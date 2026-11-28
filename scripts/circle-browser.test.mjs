@@ -14,11 +14,13 @@ import { createServer } from 'vite';
 import { createAccountSessions } from '../server/circle/account-session.js';
 import { openAccountStore } from '../experiments/circle-wallet-poc/account-store.js';
 import { createLocalSessionVault } from '../experiments/circle-wallet-poc/session-vault.js';
+import { authorizeOnramp, createOnrampSessions, onrampConfig } from '../server/onramp/session.js';
 import { createLocalWeb3 } from '../experiments/circle-wallet-poc/local-web3.js';
 import { ARC_ANY_SWAP_TOKENS, SWAP_TOKENS } from '../src/swap-quote.js';
 
 const port = Number(process.env.TERMUL_CIRCLE_BROWSER_PORT ?? 5173);
 const origin = `http://localhost:${port}`;
+const onrampOnly = process.env.TERMUL_CIRCLE_BROWSER_ONRAMP_ONLY === '1';
 const fundingOnly = process.env.TERMUL_CIRCLE_BROWSER_FUNDING_ONLY === '1';
 const globalUiOnly = process.env.TERMUL_CIRCLE_BROWSER_GLOBAL_UI_ONLY === '1';
 const account = privateKeyToAccount(generatePrivateKey());
@@ -48,7 +50,7 @@ const mockSidecarGuard = {
   },
 };
 const vite = await createServer({ mode: 'circle-local', server: { port, strictPort: true },
-  plugins: globalUiOnly || fundingOnly ? [mockSidecarGuard] : [],
+  plugins: globalUiOnly || fundingOnly || onrampOnly ? [mockSidecarGuard] : [],
   define: { 'import.meta.env.TERMUL_LOCAL_ORIGIN': JSON.stringify(origin) } });
 let browser;
 const operations = [];
@@ -93,7 +95,7 @@ export class W3SSdk {
 }
 `;
 
-async function prepare(context, { managed = true, externalPayment = false, delayedSwap = false, allowanceReset = false, arcAnyToken = false, newCircleUser = false, otpFixture, invoiceFixture = false, funding } = {}) {
+async function prepare(context, { managed = true, externalPayment = false, delayedSwap = false, allowanceReset = false, arcAnyToken = false, newCircleUser = false, otpFixture, invoiceFixture = false, funding, onrampFixture } = {}) {
   let otpRequests = 0, current, review, signature, catalogReads = 0, tokenLookups = 0;
   let swapAttempt, swapReady = !delayedSwap, swapSubmissions = 0, requoted = false;
   let initializationRequests = 0, walletAvailable = !newCircleUser;
@@ -218,6 +220,17 @@ async function prepare(context, { managed = true, externalPayment = false, delay
     const signer = funding && text.toLowerCase().includes(alternateAccount.address.toLowerCase()) ? alternateAccount : externalAccount;
     return signer.signMessage({ message: text });
   });
+  const onramp = onrampFixture && createOnrampSessions({
+    config: onrampConfig({ TERMUL_ONRAMP_ENABLED: 'enabled', TERMUL_ONRAMP_MODE: 'mock' }, { local: true }),
+    rate: () => true,
+    authenticate: headers => authorizeOnramp(headers, {
+      external: web3.onrampIdentity,
+      accounts: funding?.persistent && { access(cookie, csrf) {
+        if (csrf !== 'fixture-csrf') throw Object.assign(new Error('Forbidden'), { status: 403 });
+        return { row: { id: 'fixture-row', state: { userId: 'fixture-circle-user' } }, wallet };
+      } },
+    }),
+  });
   await context.route('**/*', async route => {
     const req = route.request();
     const url = new URL(req.url());
@@ -289,6 +302,27 @@ async function prepare(context, { managed = true, externalPayment = false, delay
       return route.abort();
     }
     if (!url.pathname.startsWith(sidecar + '/')) return route.continue();
+    if (url.pathname === sidecar + '/onramp-mock') {
+      if (!onramp) return route.abort();
+      const text = await readFile(new URL('./onramp-mock-widget.html', import.meta.url), 'utf8');
+      const scenario = onrampFixture.scenario;
+      const event = scenario === 'load-failure'
+        ? "send('INITIALIZATION_ERROR', 'PAGE_NOT_LOADED');"
+        : scenario === 'invalid-token' ? "send('INITIALIZATION_ERROR', 'INVALID_SESSION_TOKEN');" : null;
+      return route.fulfill({ contentType: 'text/html', body: event
+        ? text.replace("send('INITIALIZATION_SUCCESS', 'INITIALIZATION_SUCCESS');", event) : text });
+    }
+    if (url.pathname === sidecar + '/onramp') {
+      if (!onramp) return route.fulfill({ json: { enabled: false } });
+      if (req.method() === 'POST') {
+        onrampFixture.posts.push(req.postDataJSON());
+        await onrampFixture.wait;
+      }
+      const result = await onramp.handle(new Request(req.url(), {
+        method: req.method(), headers: await req.allHeaders(), ...(req.method() === 'POST' && { body: req.postData() }),
+      }));
+      return route.fulfill({ status: result.status, headers: Object.fromEntries(result.headers), body: await result.text() });
+    }
     if (url.pathname.endsWith('/config')) return route.fulfill({ json: { appId: 'fixture', managed, arcSwap: managed, arcAnyToken, persistentAccounts: funding?.persistent ?? false } });
     if (url.pathname.endsWith('/sdk.js')) return route.fulfill({ contentType: 'text/javascript', body: mockSdk });
     const input = req.postDataJSON();
@@ -1835,13 +1869,206 @@ async function checkInvalidReceivingWallet() {
   }
 }
 
+async function onrampPage(viewport, circle = false, enabled = true) {
+  const context = await browser.newContext({ viewport, serviceWorkers: 'block', reducedMotion: 'reduce' });
+  try {
+    let native = 192443614790130545n;
+    const onrampFixture = { posts: [] };
+    const funding = fundingMocks({
+      persistent: circle,
+      readBalance: kind => kind === 'native' ? (typeof native === 'function' ? native() : native) : 1234567n,
+    });
+    const { page, counts } = await prepare(context, { managed: false, funding, onrampFixture: enabled ? onrampFixture : undefined });
+    page.setDefaultTimeout(10_000);
+    await page.goto(origin);
+    if (circle) {
+      await waitSelection(page, 'circle');
+      assert.equal(await page.evaluate(() => window.termulWallet.session.isAuthenticated()), false);
+    } else await fundingExternal(page);
+    await page.locator('#wallet-deposit').click();
+    return { context, page, counts, onrampFixture, updateBalance: value => { native = value; } };
+  } catch (error) {
+    await context.close();
+    throw error;
+  }
+}
+
+async function openFiat(page, address) {
+  await page.locator('#deposit-fiat').click();
+  await page.getByRole('heading', { name: 'Buy USDC' }).waitFor();
+  assert.equal(await page.locator('#onramp-address').textContent(), address);
+  assert.match(await page.locator('#onramp-wallet-type').textContent(), /USDC · Arc Mainnet/);
+  assert.match(await page.locator('#onramp-confirmation').textContent(), /No Termul deposit fee/);
+  await assertDialogFits(page.locator('#deposit-dialog'));
+  await assertPageFits(page);
+}
+
+async function checkOnrampLifecycle(width, circle) {
+  const { context, page, counts, onrampFixture, updateBalance } = await onrampPage({ width, height: width === 320 ? 520 : 850 }, circle);
+  const gate = Promise.withResolvers();
+  const oldBalance = Promise.withResolvers();
+  try {
+    assert.equal(await page.getByRole('button', { name: 'Withdraw' }).isDisabled(), true);
+    const selected = circle ? wallet.address : external;
+    await openFiat(page, selected);
+    if (process.env.TERMUL_UI_SCREENSHOTS && width === 320) {
+      await page.screenshot({ path: join(process.env.TERMUL_UI_SCREENSHOTS, 'onramp-mobile.png') });
+    }
+    const numSignatures = counts().web3Signatures;
+    onrampFixture.wait = gate.promise;
+    const proceed = page.locator('#onramp-continue');
+    await proceed.evaluate(element => { element.click(); element.click(); });
+    await page.getByText('Preparing your secure onramp session…').waitFor();
+    assert.equal(await proceed.isDisabled(), true);
+    gate.resolve();
+    const widget = page.frameLocator('#onramp-widget iframe');
+    await page.getByText('Ready. Follow the provider’s instructions to continue.').waitFor();
+    assert.deepEqual(onrampFixture.posts, [{ walletAddress: selected, chainId: 5042, launch: 'iframe' }]);
+    assert.equal(await page.locator('#onramp-widget iframe').count(), 1);
+    await assertDialogFits(page.locator('#deposit-dialog'));
+    if (process.env.TERMUL_UI_SCREENSHOTS && width === 1440) {
+      await page.screenshot({ path: join(process.env.TERMUL_UI_SCREENSHOTS, 'onramp-desktop.png') });
+    }
+    await widget.getByRole('button', { name: 'Simulate payment submitted' }).click();
+    await page.getByText(/Settlement is pending/).waitFor();
+    assert.equal(await page.locator('#wallet-balance').textContent(), '0.192443');
+    if (circle) {
+      const started = page.evaluate(() => new Promise(resolve => {
+        window.onrampOldBalanceStarted = resolve;
+      }));
+      updateBalance(() => {
+        void page.evaluate(() => window.onrampOldBalanceStarted());
+        return oldBalance.promise;
+      });
+      await page.evaluate(() => { void window.arusPayRefreshSync(); });
+      await started;
+    }
+    updateBalance(2500000000000000000n);
+    await widget.getByRole('button', { name: 'Simulate settlement' }).click();
+    await page.getByText(/Simulated settlement/).waitFor();
+    oldBalance.resolve(192443614790130545n);
+    await page.waitForFunction(() => document.querySelector('#wallet-balance').textContent === '2.50');
+    assert.equal(counts().otpRequests, 0);
+    assert.equal(counts().web3Signatures, numSignatures);
+    assert.equal(counts().initializationRequests, 0);
+    assert.equal(counts().paymentSubmissions, 0);
+    await page.locator('#deposit-dialog').getByRole('button', { name: 'Close' }).click();
+    await page.locator('#deposit-dialog').waitFor({ state: 'hidden' });
+    await page.locator('#onramp-widget iframe').waitFor({ state: 'detached' });
+    assert.equal(await page.locator('#onramp-address').textContent(), '');
+  } finally {
+    gate.resolve();
+    oldBalance.resolve(192443614790130545n);
+    await context.close();
+  }
+}
+
+async function checkOnrampExpiryAndFallback() {
+  const { context, page, onrampFixture } = await onrampPage({ width: 768, height: 780 }, true);
+  try {
+    await openFiat(page, wallet.address);
+    onrampFixture.scenario = 'invalid-token';
+    await page.locator('#onramp-continue').click();
+    await page.getByText('The session expired. Request a new session to continue.').waitFor();
+    assert.equal(onrampFixture.posts.length, 1);
+    onrampFixture.scenario = 'load-failure';
+    await page.locator('#onramp-continue').click();
+    await page.getByText('The widget could not start.').waitFor();
+    onrampFixture.scenario = 'ready';
+    await page.getByRole('button', { name: 'Prepare a new window' }).click();
+    await page.getByText('Your session is ready. Open it in a new window.').waitFor();
+    const popup = page.waitForEvent('popup');
+    await page.getByRole('button', { name: 'Open secure window' }).click();
+    const pop = await popup;
+    await pop.getByRole('button', { name: 'Simulate cancellation' }).click();
+    await page.getByText('The provider flow was closed.').waitFor();
+    assert.deepEqual(onrampFixture.posts.map(item => item.launch), ['iframe', 'iframe', 'popup']);
+    await page.locator('#onramp-back').click();
+    await page.getByRole('heading', { name: 'Deposit funds' }).waitFor();
+    await page.locator('#deposit-fiat').click();
+    await page.locator('#onramp-continue').click();
+    const frame = page.frameLocator('#onramp-widget iframe');
+    await frame.getByRole('button', { name: 'Simulate payment submitted' }).click();
+    await frame.getByRole('button', { name: 'Simulate session expiry' }).click();
+    await page.getByText(/The session expired. Check payment status with your provider/).waitFor();
+    assert.equal(await page.locator('#onramp-continue').isVisible(), false);
+    assert.equal(onrampFixture.posts.length, 4);
+  } finally {
+    await context.close();
+  }
+}
+
+async function checkOnrampWalletSwitch() {
+  const { context, page, onrampFixture } = await onrampPage({ width: 390, height: 700 });
+  const gate = Promise.withResolvers();
+  try {
+    await openFiat(page, external);
+    await page.locator('#onramp-continue').click();
+    await page.getByText('Ready. Follow the provider’s instructions to continue.').waitFor();
+    await page.evaluate(address => window.changeFixtureWallet(address, null), alternateAccount.address);
+    await page.locator('#deposit-dialog').waitFor({ state: 'hidden' });
+    await page.locator('#onramp-widget iframe').waitFor({ state: 'detached' });
+    assert.equal(await page.locator('#onramp-address').textContent(), '');
+
+    await page.locator('nav [data-nav="create"]:visible').click();
+    await page.locator('#verify-wallet').click();
+    await page.locator('#invoice-form').waitFor();
+    await page.locator('nav [data-nav="dashboard"]:visible').click();
+    await page.locator('#wallet-deposit').click();
+    await openFiat(page, alternateAccount.address);
+    onrampFixture.wait = gate.promise;
+    const post = page.waitForRequest(request => request.url().endsWith('/onramp') && request.method() === 'POST');
+    await page.locator('#onramp-continue').click();
+    await post;
+    await page.evaluate(() => window.termulWallet.disconnect());
+    await page.locator('#deposit-dialog').waitFor({ state: 'hidden' });
+    gate.resolve();
+    assert.equal(await page.locator('#onramp-widget iframe').count(), 0);
+    assert.equal(await page.locator('#onramp-address').textContent(), '');
+  } finally {
+    gate.resolve();
+    await context.close();
+  }
+}
+
+async function checkOnrampDisabledCrypto() {
+  const { context, page } = await onrampPage({ width: 390, height: 780 }, false, false);
+  try {
+    await page.getByText('Fiat deposits are unavailable.').waitFor();
+    assert.equal(await page.locator('#deposit-fiat').isDisabled(), true);
+    assert.equal(await page.getByRole('button', { name: 'Withdraw' }).isDisabled(), true);
+    await page.locator('#deposit-crypto').click();
+    await page.locator('#deposit-qr').waitFor();
+    await assertQrAddress(page, external);
+    await page.locator('#deposit-back').click();
+    await page.getByText('Fiat deposits are unavailable.').waitFor();
+  } finally {
+    await context.close();
+  }
+}
+
 try {
   await vite.listen();
   browser = await chromium.launch({ executablePath: process.env.TERMUL_CHROMIUM, headless: true,
     args: ['--disable-background-networking'] });
   const onboardingOnly = process.env.TERMUL_CIRCLE_BROWSER_ONBOARDING_ONLY === '1';
   const invoiceOnly = process.env.TERMUL_CIRCLE_BROWSER_INVOICE_ONLY === '1';
-  if (fundingOnly) {
+  if (onrampOnly) {
+    const checks = [
+      ['320px External Web3 confirmation, iframe and verified balance refresh', () => checkOnrampLifecycle(320, false)],
+      ['1440px restored Circle account, iframe and verified balance refresh', () => checkOnrampLifecycle(1440, true)],
+      ['768px initialization failure, expiry, popup fallback and cancellation', checkOnrampExpiryAndFallback],
+      ['390px wallet switch, disconnection and stale response', checkOnrampWalletSwitch],
+      ['disabled onramp, Transfer crypto QR and disabled Withdraw', checkOnrampDisabledCrypto],
+    ];
+    let failures = 0;
+    for (const [name, check] of checks) {
+      try { await check(); console.log('PASS ' + name); }
+      catch (error) { console.error('FAIL ' + name, error); failures++; }
+    }
+    console.log('Onramp Chromium: ' + (checks.length - failures) + ' passed, ' + failures + ' failed.');
+    if (failures) process.exitCode = 1;
+  } else if (fundingOnly) {
     const checks = [
       ...[320, 390, 768, 1440].map(width => [width + 'px wallet and QR', () => checkFundingLayout(width, width >= 768)]),
       ['independent balances, exact precision and retrieval states', checkFundingBalanceStates],
@@ -1908,7 +2135,7 @@ try {
     await checkStablecoinSwap('EURC', { width: 375, height: 812 }, { reload: true });
     console.log('Circle stablecoin Chromium PASS: both directions, desktop and mobile, review cancellation, delayed confirmation and refresh recovery.');
   }
-  if (!fundingOnly && !globalUiOnly && !invoiceOnly && !onboardingOnly && process.env.TERMUL_CIRCLE_BROWSER_ANY_TOKEN_ONLY !== '1') {
+  if (!onrampOnly && !fundingOnly && !globalUiOnly && !invoiceOnly && !onboardingOnly && process.env.TERMUL_CIRCLE_BROWSER_ANY_TOKEN_ONLY !== '1') {
     await checkCircleAllowanceReset();
     console.log('Continuous Circle swap Chromium PASS: reset, verified allowance, refresh recovery, renewed fee review and final settlement.');
   }

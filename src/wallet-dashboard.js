@@ -1,3 +1,4 @@
+import { createFiatDeposit } from './onramp-deposit.js';
 import { formatUnits, isAddress, zeroAddress } from 'viem';
 import { encode } from 'uqr';
 import { arcNetwork } from './arc-network.js';
@@ -46,6 +47,27 @@ async function verifyReceivingWallet(wallet) {
   if (!addressIsCurrent(wallet)) throw new Error('Wallet changed.');
 }
 
+const fiat = createFiatDeposit({
+  dialog,
+  wallet: () => dialogWallet,
+  isCurrent: wallet => dialog.open && addressIsCurrent(wallet),
+  verifyWallet: verifyReceivingWallet,
+  show() {
+    clearReceive();
+    title.textContent = 'Buy USDC';
+    description.textContent = 'Confirm the wallet receiving your USDC.';
+    methods.hidden = true;
+    title.focus();
+  },
+  back() {
+    showMethods();
+    title.focus();
+    void fiat.checkAvailability();
+  },
+  notify: message => { dashboardFeedback.textContent = message; },
+  refresh: wallet => window.arusPayRefreshSync?.(wallet),
+});
+
 function clearReceive() {
   depositRevision++;
   transfer.disabled = false;
@@ -56,6 +78,7 @@ function clearReceive() {
 }
 
 function showMethods() {
+  fiat.reset();
   clearReceive();
   title.textContent = 'Deposit funds';
   description.textContent = 'Choose how to fund your wallet.';
@@ -83,6 +106,7 @@ deposit.addEventListener('click', () => {
   showMethods();
   dialog.showModal();
   title.focus();
+  void fiat.checkAvailability();
 });
 
 dialog.addEventListener('close', () => {
@@ -121,6 +145,7 @@ transfer.addEventListener('click', async () => {
 
 byId('deposit-back').addEventListener('click', () => {
   showMethods();
+  void fiat.checkAvailability();
   transfer.focus();
 });
 
@@ -158,6 +183,7 @@ function sync(visible) {
   if ((!next && !dashboardWallet) || (next?.type === dashboardWallet?.type && sameWallet(next, dashboardWallet))) return;
   dashboardWallet = next;
   if (dialog.open) {
+    fiat.reset({ notify: false });
     clearReceive();
     dialog.close();
   }

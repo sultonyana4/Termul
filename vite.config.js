@@ -1,7 +1,8 @@
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { defineConfig, loadEnv } from 'vite';
-import { FEE_POLICY_CHECK, FEE_POLICY_FILE, LOCAL_FEE_POLICY_ORIGIN, parseFeePolicy, serializeFeePolicy } from './src/fee-policy.js';
+import { allowedLocalProxyRequest, LOCAL_HTTPS_ORIGIN, localDevelopmentOrigin, readLocalTls } from './server/local-development.js';
+import { FEE_POLICY_CHECK, FEE_POLICY_FILE, parseFeePolicy, serializeFeePolicy } from './src/fee-policy.js';
 import { resolveArcNetwork } from './src/arc-network.js';
 import { feePolicyChallenge } from './src/fee-policy-server.js';
 import { FIXTURE_MARKER, releaseFeePolicy, requireWalletEndpoint, verifyRelease } from './scripts/release-policy.mjs';
@@ -15,13 +16,12 @@ const publicNames = [
   'VITE_TERMUL_MAINNET_RPC_URL',
 ];
 
-function addLocalPolicyRoutes(server, readPolicy, circleLocal = false) {
+function addLocalPolicyRoutes(server, readPolicy, localOrigin) {
   server.middlewares.use(async (req, res, next) => {
-    const url = new URL(req.url, circleLocal ? LOCAL_FEE_POLICY_ORIGIN : 'http://localhost');
+    const url = new URL(req.url, localOrigin ?? 'http://localhost');
     if (url.pathname !== '/' + FEE_POLICY_FILE && url.pathname !== FEE_POLICY_CHECK) return next();
     const headers = { 'Cache-Control': 'no-store' };
-    if (circleLocal && (!['127.0.0.1', '::ffff:127.0.0.1', '::1'].includes(req.socket.remoteAddress)
-      || req.headers.host !== 'localhost:5173' || url.origin !== LOCAL_FEE_POLICY_ORIGIN)) {
+    if (localOrigin && (!allowedLocalProxyRequest(req, localOrigin) || url.origin !== localOrigin)) {
       res.writeHead(403, headers);
       return res.end();
     }
@@ -31,7 +31,7 @@ function addLocalPolicyRoutes(server, readPolicy, circleLocal = false) {
       response = url.pathname === FEE_POLICY_CHECK
         ? feePolicyChallenge(new Request(url, { method: req.method }), policy.version === '0' ? {} : {
           bps: String(policy.bps), version: policy.version, environment: 'development',
-        }, { local: circleLocal })
+        }, { local: Boolean(localOrigin), localOrigin })
         : Response.json(serializeFeePolicy(policy), { headers });
     } catch {
       response = Response.json({ error: 'Fee policy unavailable.' }, { headers, status: 503 });
@@ -48,9 +48,12 @@ export default defineConfig(({ mode, command }) => {
   const body = JSON.stringify(serializeFeePolicy(policy)) + '\n';
   const circleReleaseUi = command === 'build' && mode === 'production' && process.env.TERMUL_CIRCLE_RELEASE_UI === 'enabled';
   const circleLocal = command === 'serve' && mode === 'circle-local' && process.env.TERMUL_LOCAL_CIRCLE === 'enabled';
+  const localOrigin = circleLocal ? localDevelopmentOrigin(process.env) : null;
+  const https = localOrigin === LOCAL_HTTPS_ORIGIN ? readLocalTls(process.env, import.meta.dirname) : undefined;
   const circleRoutes = { '/__termul_circle/api': '/termul-api', '/__termul_circle/config': '/termul-config',
     '/__termul_circle/session': '/termul-session', '/__termul_circle/sdk.js': '/circle-sdk.js',
-    '/__termul_circle/web3': '/termul-web3', '/__termul_circle/history': '/termul-history' };
+    '/__termul_circle/web3': '/termul-web3', '/__termul_circle/history': '/termul-history',
+    '/__termul_circle/onramp-mock': '/termul-onramp-mock', '/__termul_circle/onramp': '/termul-onramp' };
   const browserFixture = mode === 'browser-fixture';
   if (command === 'build' && !['production', 'browser-fixture'].includes(mode)) {
     throw new Error('Use production mode for releases or browser-fixture mode for offline Chromium.');
@@ -71,10 +74,10 @@ export default defineConfig(({ mode, command }) => {
     envPrefix: [],
     define: { ...Object.fromEntries(publicNames.map(name => ['import.meta.env.' + name, JSON.stringify(publicEnv[name]) ?? 'undefined'])),
       'import.meta.env.TERMUL_LOCAL_CIRCLE': JSON.stringify(circleLocal),
-      'import.meta.env.TERMUL_LOCAL_ORIGIN': JSON.stringify(circleLocal ? 'http://localhost:5173' : null),
+      'import.meta.env.TERMUL_LOCAL_ORIGIN': JSON.stringify(localOrigin),
       'import.meta.env.TERMUL_CIRCLE_RELEASE_UI': JSON.stringify(circleReleaseUi) },
     server: { allowedHosts, ...(circleLocal ? {
-      host: '127.0.0.1', port: 5173, strictPort: true,
+      host: '127.0.0.1', port: 5173, strictPort: true, ...(https && { https }),
       proxy: Object.fromEntries(Object.entries(circleRoutes).map(([path, route]) => [path, {
         target: 'http://127.0.0.1:4173', headers: { host: 'localhost:4173' }, rewrite: () => route,
       }])),
@@ -84,16 +87,14 @@ export default defineConfig(({ mode, command }) => {
       name: 'termul-release-policy',
       configureServer(server) {
         if (circleLocal) server.middlewares.use((req, res, next) => {
-          if (!req.url.startsWith('/__termul_circle/')) return next();
-          if (!['127.0.0.1', '::ffff:127.0.0.1', '::1'].includes(req.socket.remoteAddress)
-            || req.headers.host !== 'localhost:5173'
-            || (req.method === 'POST' && req.headers.origin !== 'http://localhost:5173')) {
+          if (!https && !req.url.startsWith('/__termul_circle/')) return next();
+          if (!allowedLocalProxyRequest(req, localOrigin)) {
             res.writeHead(403, { 'Cache-Control': 'no-store' });
             return res.end();
           }
           next();
         });
-        addLocalPolicyRoutes(server, () => policy, circleLocal);
+        addLocalPolicyRoutes(server, () => policy, localOrigin);
       },
       configurePreviewServer(server) {
         const manifest = resolve(server.config.root, server.config.build.outDir, FEE_POLICY_FILE);

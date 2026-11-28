@@ -1,5 +1,8 @@
 import { resolveReleaseFeePolicy } from '../../src/fee-policy.js';
 import { createServer } from 'node:http';
+import { Readable } from 'node:stream';
+import { localDevelopmentOrigin, loopback } from '../../server/local-development.js';
+import { authorizeOnramp, createLocalOnrampRate, createOnrampSessions, onrampConfig } from '../../server/onramp/session.js';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { readFile } from 'node:fs/promises';
@@ -29,7 +32,7 @@ const ready = Boolean(apiKey && !apiKey.startsWith('replace_') && uuidPattern.te
 const pilotEnabled = process.env.CIRCLE_MANAGED_INVOICE_PILOT === 'enabled';
 const paymentEnabled = process.env.CIRCLE_MANAGED_PAYMENT_PILOT === 'enabled';
 const localEnabled = process.env.CIRCLE_TERMUL_LOCAL === 'enabled';
-const localOrigin = 'http://localhost:5173';
+const localOrigin = localDevelopmentOrigin(process.env);
 const appEnabled = process.env.CIRCLE_TERMUL_MANAGED === 'enabled' && process.env.CIRCLE_TERMUL_LOCAL === 'enabled';
 const swapEnabled = appEnabled && process.env.CIRCLE_TERMUL_ARC_SWAP === 'enabled';
 const anyTokenEnabled = swapEnabled && process.env.CIRCLE_TERMUL_ARC_ANY_TOKEN === 'enabled';
@@ -80,6 +83,12 @@ const accounts = localOperations && createAccountSessions({
   },
 });
 
+const onramp = createOnrampSessions({
+  config: localEnabled ? onrampConfig(process.env, { local: true }) : null,
+  authenticate: headers => authorizeOnramp(headers, { accounts, external: web3?.onrampIdentity }),
+  rate: createLocalOnrampRate(),
+});
+
 const files = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/style.css', ['style.css', 'text/css; charset=utf-8']],
@@ -115,7 +124,7 @@ const server = createServer(async (request, response) => {
   response.setHeader('Referrer-Policy', 'no-referrer');
   response.setHeader('X-Content-Type-Options', 'nosniff');
   response.setHeader('X-Frame-Options', 'DENY');
-  if (request.headers.host !== host) return json(response, 403, { error: 'Use the local PoC URL.' });
+  if (!loopback(request.socket.remoteAddress) || request.headers.host !== host) return json(response, 403, { error: 'Use the local PoC URL.' });
   try {
     const path = request.url.split('?', 1)[0];
     if (request.method === 'GET' && path === '/config') return json(response, 200, { appId: ready ? appId : null, pilotEnabled: Boolean(ready && pilotEnabled), paymentEnabled: Boolean(ready && paymentEnabled) });
@@ -128,6 +137,22 @@ const server = createServer(async (request, response) => {
     if (request.method === 'GET' && path === '/termul-config') {
       return json(response, 200, { appId: localOperations ? appId : null, managed: Boolean(localOperations && appEnabled),
         arcSwap: Boolean(localOperations && swapEnabled), arcAnyToken: Boolean(localOperations && anyTokenEnabled), persistentAccounts: Boolean(accounts) });
+    }
+    if (path === '/termul-onramp') {
+      const body = request.method === 'POST' ? { body: Readable.toWeb(request), duplex: 'half' } : {};
+      const result = await onramp.handle(new Request(localOrigin + '/__termul_circle/onramp', {
+        method: request.method, headers: request.headers, ...body,
+      }));
+      response.writeHead(result.status, Object.fromEntries(result.headers));
+      return response.end(await result.text());
+    }
+    if (request.method === 'GET' && path === '/termul-onramp-mock' && onramp.config.mode === 'mock') {
+      const body = await readFile(new URL('../../scripts/onramp-mock-widget.html', import.meta.url));
+      response.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8', 'X-Frame-Options': 'SAMEORIGIN',
+        'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'",
+      });
+      return response.end(body);
     }
     if (request.method === 'POST' && request.url === '/termul-session') {
       if (request.headers.origin !== localOrigin) throw new LocalError(403, 'The local Termul origin is required.');

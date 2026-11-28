@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { getAddress, isAddress } from 'viem';
+import { LOCAL_HTTP_ORIGIN } from '../../server/local-development.js';
 import { makeLocalChallenge, verifyLocalChallenge } from './siwe.js';
 
 const mint = () => randomBytes(32).toString('hex');
@@ -8,6 +9,8 @@ const fail = (status, message) => { throw Object.assign(new Error(message), { st
 
 export function createLocalWeb3({ arc, origin, metadata, now = Date.now, proofs }) {
   const challenges = new Map();
+  // Retain existing HTTP proofs and namespace new HTTPS proofs in the same store.
+  const proofDigest = token => digest(origin === LOCAL_HTTP_ORIGIN ? token : origin + ':' + token);
   const memory = new Map();
   const sessions = proofs ?? {
     prune(time) { for (const [key, proof] of memory) if (proof.expiresAt <= time) memory.delete(key); },
@@ -15,7 +18,7 @@ export function createLocalWeb3({ arc, origin, metadata, now = Date.now, proofs 
     get: key => memory.get(key), set: (key, proof) => memory.set(key, proof), delete: key => memory.delete(key),
   };
   let recentChallenge = [];
-  return async (input, authorization) => {
+  const handle = async (input, authorization) => {
     const time = now();
     for (const [key, item] of challenges) if (item.expiresAt <= time) challenges.delete(key);
     sessions.prune(time);
@@ -47,11 +50,11 @@ export function createLocalWeb3({ arc, origin, metadata, now = Date.now, proofs 
       const sessionToken = mint();
       const walletAddress = challenge.address.toLowerCase();
       const expiresAt = now() + 24 * 60 * 60_000;
-      sessions.set(digest(sessionToken), { address: walletAddress, expiresAt, verifiedAt: now() });
+      sessions.set(proofDigest(sessionToken), { address: walletAddress, expiresAt, verifiedAt: now() });
       return { sessionToken, walletAddress, expiresAt: new Date(expiresAt).toISOString() };
     }
     const bearer = /^Bearer ([a-f0-9]{64})$/.exec(authorization ?? '')?.[1];
-    const key = bearer && digest(bearer);
+    const key = bearer && proofDigest(bearer);
     const session = sessions.get(key);
     if (!session) fail(401, 'Local wallet session expired. Verify again.');
     if (!isAddress(input.walletAddress ?? '', { strict: false }) || input.walletAddress.toLowerCase() !== session.address) {
@@ -61,4 +64,10 @@ export function createLocalWeb3({ arc, origin, metadata, now = Date.now, proofs 
     if (['save_profile', 'save_invoice'].includes(input.action) && now() - session.verifiedAt >= 6 * 60_000) fail(401, 'Verify ownership again before changing metadata.');
     return metadata.request(session, { ...input, metadataAction: input.action }, { external: true, arc });
   };
+  handle.onrampIdentity = token => {
+    sessions.prune(now());
+    const session = sessions.get(proofDigest(token));
+    return session && session.expiresAt > now() ? { wallet_address: session.address } : null;
+  };
+  return handle;
 }

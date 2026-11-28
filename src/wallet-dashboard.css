@@ -75,3 +75,10 @@
   #dashboard-view .metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .wallet-funding .btn { flex: 1 1 auto; }
 }
+
+#deposit-fiat-status { margin: -4px 0 0; }
+#deposit-dialog:has(#onramp-widget:not([hidden])) { --dialog-width: 580px; }
+#onramp-address { padding: 10px 12px; background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius-control); }
+#onramp-status:empty { display: none; }
+#onramp-widget { height: clamp(340px, 64dvh, 680px); border: 1px solid var(--line); border-radius: var(--radius-control); overflow: hidden; }
+#onramp-widget iframe { display: block; max-width: 100%; }

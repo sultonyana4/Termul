@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Onramp test fixture</title>
+<style>
+  body { background: #101520; color: #f4f7fb; margin: 0; padding: 24px; font: 15px/1.5 system-ui; }
+  h1 { font-size: 20px; }
+  button { min-height: 44px; margin: 0 8px 8px 0; padding: 8px 12px; border: 1px solid #546479; border-radius: 10px; background: #1a2231; color: inherit; font: inherit; }
+  button:focus-visible { outline: 2px solid #65e4d0; }
+</style>
+<h1>Onramp test fixture</h1>
+<p>Test only. No payments or transfers are made.</p>
+<button data-event="DEPOSIT_SUBMITTED">Simulate payment submitted</button>
+<button data-event="DEPOSIT_SETTLED">Simulate settlement</button>
+<button data-event="CANCELED_BY_CUSTOMER">Simulate cancellation</button>
+<button data-event="SESSION_TIMEOUT">Simulate session expiry</button>
+<script>
+  const target = window.opener || window.parent;
+  const send = (event, code, payload = {}) => target.postMessage({ event, code, payload }, location.origin);
+  document.addEventListener('click', event => {
+    const code = event.target.dataset.event;
+    if (!code) return;
+    send(code.startsWith('DEPOSIT_') ? code : 'DEPOSIT_NOT_COMPLETED', code,
+      code === 'DEPOSIT_SUBMITTED' ? { tokenSymbol: 'USDC', settlementExpected: true } : { tokenSymbol: 'USDC' });
+  });
+  send('INITIALIZATION_SUCCESS', 'INITIALIZATION_SUCCESS');
+</script>
+</html>

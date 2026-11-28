@@ -1,3 +1,4 @@
+import { requestOnrampSession } from './onramp-request.js';
 import { stringToHex } from 'viem';
 import { parseSiweMessage } from 'viem/siwe';
 import { arcNetwork } from './arc-network.js';
@@ -156,6 +157,15 @@ export function createWalletSession({ getWallet, getProvider, url, origin, fetch
 
   return {
     authenticate, restore, invalidate, isAuthenticated: () => Boolean(snapshot()),
+    async createOnrampSession(expected, launch, signal) {
+      const auth = snapshot();
+      if (circleSign || arcNetwork.error || origin() !== expectedOrigin || !sameWallet(auth?.wallet, expected)) {
+        throw Object.assign(new Error('Verify the selected Arc wallet.'), { status: 401 });
+      }
+      const result = await requestOnrampSession(auth.wallet, launch, 'Authorization', 'Bearer ' + auth.token, signal, fetchRequest);
+      if (snapshot() !== auth) throw new Error('The wallet session changed.');
+      return result;
+    },
     ...(circleSign && {
       async requestManagedInvoice(action, body) {
         const auth = snapshot();

@@ -34,8 +34,9 @@ export function createAccountSessions({ key, store, circle, arc, origin, appId, 
   const derive = purpose => createHmac('sha256', master).update(scope + ':' + purpose).digest();
   const encryptionKey = derive('encryption');
   const csrfKey = derive('csrf');
-  const name = local ? 'termul_local_account' : '__Host-termul_account';
-  const cookie = (value, maxAge) => `${name}=${value}; Max-Age=${maxAge}; Path=${local ? '/__termul_circle/' : '/'}; HttpOnly; SameSite=Strict${local ? '' : '; Secure'}`;
+  const localHttps = local && new URL(origin).protocol === 'https:';
+  const name = localHttps ? '__Secure-termul_local_account' : local ? 'termul_local_account' : '__Host-termul_account';
+  const cookie = (value, maxAge) => `${name}=${value}; Max-Age=${maxAge}; Path=${local ? '/__termul_circle/' : '/'}; HttpOnly; SameSite=Strict${local && !localHttps ? '' : '; Secure'}`;
   const handleFor = header => {
     const entries = (header ?? '').split(';').map(entry => entry.trim()).filter(entry => entry.startsWith(name + '='));
     const raw = entries.length === 1 ? entries[0].slice(name.length + 1) : '';

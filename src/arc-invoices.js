@@ -1548,7 +1548,15 @@ async function readArcDashboard(address) {
   if (refreshButton) refreshButton.disabled = false;
 }
 
-window.arusPayRefreshSync = () => refreshArcDashboard();
+window.arusPayRefreshSync = async settledWallet => {
+  if (!settledWallet) return refreshArcDashboard();
+  const current = () => sameWallet(settledWallet, activeWalletSelection)
+    && sameWallet(settledWallet, window.termulWallet?.getSelection()) && canReadWalletDashboard();
+  if (!current()) return;
+  // A pre-settlement balance read may already be running.
+  await dashboardSync?.promise.catch(() => {});
+  if (current()) return refreshArcDashboard();
+};
 window.arusPayAveragePaymentTime = averagePaymentTime;
 if (window.arusPayApi) window.arusPayApi.clearPaymentAttemptCache = clearLocalPaymentAttemptCache;
 $('#refresh-chain-sync')?.addEventListener('click', () => {

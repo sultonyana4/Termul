@@ -24,6 +24,7 @@
     "test:fee-policy": "node scripts/fee-policy.test.mjs"
   },
   "dependencies": {
+    "@circle-fin/onramp-kit": "1.0.11",
     "@circle-fin/user-controlled-wallets": "10.8.1",
     "@circle-fin/w3s-pw-web-sdk": "1.1.11",
     "@lifi/sdk-provider-ethereum": "4.3.1",

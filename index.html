@@ -126,7 +126,8 @@
  <p id="deposit-description">Choose how to fund your wallet.</p>
  <div id="deposit-methods" class="deposit-methods">
   <button class="wallet-choice" id="deposit-crypto" type="button"><strong>Transfer crypto</strong><small>Receive USDC from another wallet.</small></button>
-  <button class="wallet-choice" type="button" disabled><strong>Buy with fiat</strong><small>Coming later</small></button>
+  <button class="wallet-choice" id="deposit-fiat" type="button" aria-describedby="deposit-fiat-status" disabled><strong>Buy with fiat</strong></button>
+  <p id="deposit-fiat-status" class="hint" role="status">Fiat deposits are unavailable.</p>
  </div>
  <div id="deposit-receive" hidden>
   <p class="deposit-warning">Send USDC using Arc Mainnet only. Transfers using an unsupported network may result in loss of funds.</p>
@@ -136,6 +137,23 @@
   <p class="hint">This QR code shares your address. Select USDC and Arc Mainnet in your sending wallet or exchange.</p>
   <p class="hint">No Termul deposit fee. Your sending wallet or exchange may charge network fees.</p>
   <div class="deposit-actions"><button class="btn btn-quiet" id="deposit-back" type="button">Back</button><button class="btn btn-primary" id="deposit-copy" type="button">Copy address</button></div>
+ </div>
+ <div id="deposit-onramp" hidden>
+  <p id="onramp-test-note" class="deposit-warning" hidden></p>
+  <div id="onramp-confirmation">
+   <p id="onramp-wallet-type" class="deposit-address-label"></p>
+   <code id="onramp-address" class="wallet-address mono"></code>
+   <p>Payment and identity checks are handled by third-party providers. Available methods, limits, rates, and fees depend on your location and provider.</p>
+   <p class="hint">No Termul deposit fee. Payment provider and network fees may apply.</p>
+  </div>
+  <p id="onramp-status" role="status" aria-live="polite"></p>
+  <div id="onramp-widget" hidden></div>
+  <div class="deposit-actions">
+   <button class="btn btn-quiet" id="onramp-back" type="button">Back</button>
+   <button class="btn btn-primary" id="onramp-continue" type="button">Continue to buy USDC</button>
+   <button class="btn btn-primary" id="onramp-popup-prepare" type="button" hidden>Prepare a new window</button>
+   <button class="btn btn-primary" id="onramp-popup-open" type="button" hidden>Open secure window</button>
+  </div>
  </div>
  <p id="deposit-feedback" class="hint" role="status"></p>
 </dialog>

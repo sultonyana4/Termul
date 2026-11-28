@@ -1,3 +1,4 @@
+import { requestOnrampSession } from './onramp-request.js';
 import { formatUnits, isAddressEqual, recoverMessageAddress } from 'viem';
 import { circleLifiNetworks } from './circle-lifi-routes.js';
 import { createWalletSession } from './wallet-session.js';
@@ -806,6 +807,15 @@ Calldata hash ${review.calldataHash}` :
       authenticate, invalidate, isAuthenticated: ownsSession,
       hasAccountAccess: () => persistent ? activeAccount() : ownsSession(),
       walletReauthenticationRequired: () => persistent && account?.walletReauthRequired === true,
+      async createOnrampSession(expected, launch, signal) {
+        const snapshot = selection;
+        if (!persistent || !activeAccount() || !account.csrf || snapshot !== expected) {
+          throw Object.assign(new Error('Sign in to the selected Termul account.'), { status: 401 });
+        }
+        const result = await requestOnrampSession(snapshot, launch, 'X-Termul-CSRF', account.csrf, signal);
+        if (snapshot !== selection || !activeAccount()) throw new Error('The selected wallet changed.');
+        return result;
+      },
       async request(metadataAction, payload, expectedAddress) {
         if (persistent) {
           const snapshot = selection;
