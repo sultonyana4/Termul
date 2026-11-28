@@ -9,7 +9,9 @@ import { openPilotJournal } from './pilot-journal.js';
 import { PilotError } from './invoice-pilot.js';
 import { openLocalMetadata } from './local-metadata.js';
 import { openInitializationStore } from './initialization-store.js';
-import { createLocalSessionVault } from './session-vault.js';
+import { localAccountKey, openAccountStore } from './account-store.js';
+import { accountActions, createAccountSessions } from '../../server/circle/account-session.js';
+import { historyItem } from '../../server/circle/managed-api.js';
 import { arcHistoryRpc, arcRpc } from './arc.js';
 import { openArcIndex } from './arc-index.js';
 import { createLocalWeb3 } from './local-web3.js';
@@ -37,7 +39,8 @@ const pilotJournal = ready && (pilotEnabled || paymentEnabled || localEnabled ||
 const initialization = ready && openInitializationStore(fileURLToPath(new URL('./.env.pilot-journal/initialization.sqlite', import.meta.url)));
 const otpState = { next: 0, requests: [], pending: false };
 const metadata = localEnabled && openLocalMetadata(fileURLToPath(new URL('./.env.pilot-journal/local-metadata.sqlite', import.meta.url)), pilotJournal);
-const web3 = localEnabled && createLocalWeb3({ arc: arcRpc, origin: localOrigin, metadata });
+const accountStore = localEnabled && openAccountStore(fileURLToPath(new URL('./.env.account-session.sqlite', import.meta.url)));
+const web3 = localEnabled && createLocalWeb3({ arc: arcRpc, origin: localOrigin, metadata, proofs: accountStore.externalProofs });
 const index = localEnabled && openArcIndex(fileURLToPath(new URL('./.env.arc-invoice-index.sqlite', import.meta.url)), arcHistoryRpc, { criticalClient: arcRpc });
 const operations = ready && createOperations({
   circle: initiateUserControlledWalletsClient({ apiKey }), arc: arcRpc, origin, testEmail, otpState, initialization, allowInitialization,
@@ -54,7 +57,28 @@ const localOperations = ready && localEnabled && createOperations({
   metadata,
 });
 
-const vault = createLocalSessionVault();
+const accounts = localOperations && createAccountSessions({
+  key: localAccountKey(fileURLToPath(new URL('./.env.account-session.key', import.meta.url))),
+  store: accountStore,
+  origin: localOrigin, appId, local: true, arc: arcRpc, circle: initiateUserControlledWalletsClient({ apiKey }),
+  async read(wallet, action, terms) {
+    if (action === 'history') {
+      const rows = await pilotJournal?.history(wallet.address) ?? [];
+      return { attempts: rows.filter(row => row.walletId === wallet.id).map(historyItem) };
+    }
+    if (!['get_profile', 'get_invoices', 'get_payment_attempt'].includes(action)) throw new LocalError(400, 'Invalid account read.');
+    return metadata.request(wallet, { ...terms, metadataAction: action });
+  },
+  metadata(current, action, terms, revalidate) {
+    if (!['save_profile', 'save_invoice', 'reserve_payment_attempt', 'save_payment_attempt', 'clear_payment_attempt'].includes(action)) {
+      throw new LocalError(400, 'Invalid wallet operation.');
+    }
+    if (['save_profile', 'save_invoice'].includes(action) && Date.now() - current.proof.verifiedAt >= 6 * 60_000) {
+      throw new LocalError(401, 'Verify your wallet again before changing metadata.');
+    }
+    return revalidate().then(() => metadata.request(current.wallet, { ...terms, metadataAction: action }));
+  },
+});
 
 const files = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
@@ -103,13 +127,14 @@ const server = createServer(async (request, response) => {
     }
     if (request.method === 'GET' && path === '/termul-config') {
       return json(response, 200, { appId: localOperations ? appId : null, managed: Boolean(localOperations && appEnabled),
-        arcSwap: Boolean(localOperations && swapEnabled), arcAnyToken: Boolean(localOperations && anyTokenEnabled) });
+        arcSwap: Boolean(localOperations && swapEnabled), arcAnyToken: Boolean(localOperations && anyTokenEnabled), persistentAccounts: Boolean(accounts) });
     }
     if (request.method === 'POST' && request.url === '/termul-session') {
       if (request.headers.origin !== localOrigin) throw new LocalError(403, 'The local Termul origin is required.');
       if (!localOperations) throw new LocalError(503, 'Local Circle sign-in is unavailable.');
-      const result = await vault.handle(await readInput(request), request.headers.cookie,
-        userToken => localOperations({ action: 'wallet', userToken }));
+      const input = await readInput(request);
+      if (!accountActions.has(input.action)) throw new LocalError(400, 'Invalid Termul account request.');
+      const result = await accounts.handle(input, request.headers.cookie, request.headers['x-termul-csrf']);
       if (result.cookie) response.setHeader('Set-Cookie', result.cookie);
       return json(response, result.status ?? 200, result.body);
     }
@@ -128,7 +153,26 @@ const server = createServer(async (request, response) => {
     if (request.method === 'POST' && request.url === '/termul-api') {
       if (request.headers.origin !== localOrigin) throw new LocalError(403, 'The local Termul origin is required.');
       if (!localOperations) throw new LocalError(503, 'Local Circle sign-in is unavailable.');
-      return json(response, 200, await localOperations(await readInput(request)));
+      const input = await readInput(request);
+      if (['otp', 'local-public-invoice', 'wallet', 'initialization-status', 'initialize'].includes(input.action)) {
+        return json(response, 200, await localOperations(input));
+      }
+      if (!['attempt-history', 'pilot-status', 'pilot-review', 'pilot-execute', 'swap-status', 'swap-review', 'swap-execute'].includes(input.action)) {
+        throw new LocalError(400, 'Invalid local wallet operation.');
+      }
+      const header = request.headers.cookie;
+      const csrf = request.headers['x-termul-csrf'];
+      const getAccount = () => accounts.access(header, csrf, { wallet: true });
+      const current = await getAccount();
+      const revalidate = async () => {
+        const latest = await getAccount();
+        if (latest.auth.userToken !== current.auth.userToken || latest.proof.hash !== current.proof.hash) {
+          throw new LocalError(401, 'The wallet session changed.');
+        }
+      };
+      return json(response, 200, await localOperations({
+        ...input, userToken: current.auth.userToken, walletId: current.wallet.id, walletAddress: current.wallet.address,
+      }, { verifiedAt: current.proof.verifiedAt, revalidate }));
     }
     if (request.method !== 'POST' || request.url !== '/api') return json(response, 404, { error: 'Not found.' });
     if (request.headers.origin !== origin) throw new LocalError(403, 'The local origin is required.');

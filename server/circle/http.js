@@ -13,7 +13,7 @@ export async function readJson(request) {
     const { done, value } = await reader.read();
     if (done) break;
     length += value.length;
-    if (length > 8192) {
+    if (length > 16_384) {
       await reader.cancel();
       deny(413, 'Request exceeds the allowed size.');
     }

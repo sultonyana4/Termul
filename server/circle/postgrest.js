@@ -6,12 +6,13 @@ export function createCircleStore({ url, serviceKey, fetcher = fetch, now = Date
   const base = new URL('/rest/v1/', url);
   if (base.protocol !== 'https:') throw new Error('Supabase HTTPS is required.');
 
-  async function request(path, { query, method = 'GET', body, returning = false } = {}) {
+  async function request(path, { query, method = 'GET', body, returning = false, prefer } = {}) {
     const target = new URL(path, base);
     target.search = new URLSearchParams(query);
     const response = await fetcher(target, {
       method, redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(5000),
-      headers: { apikey: serviceKey, Authorization: 'Bearer ' + serviceKey, 'Content-Type': 'application/json', ...(returning && { Prefer: 'return=representation' }) },
+      headers: { apikey: serviceKey, Authorization: 'Bearer ' + serviceKey, 'Content-Type': 'application/json',
+        ...(returning ? { Prefer: 'return=representation' } : prefer && { Prefer: prefer }) },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
     if (!response.ok) throw Object.assign(new Error('Circle persistence is unavailable.'), { httpStatus: response.status });
@@ -20,6 +21,19 @@ export function createCircleStore({ url, serviceKey, fetcher = fetch, now = Date
   }
 
   const rpc = (name, body) => request('rpc/' + name, { method: 'POST', body });
+  const filters = values => Object.fromEntries(Object.entries(values ?? {}).map(([field, value]) =>
+    [field, value === null ? 'is.null' : 'eq.' + value]));
+  const walletDb = {
+    rpc,
+    read: (table, values, select, limit, order) => request(table, {
+      query: { ...filters(values), select, limit, ...(order && { order }) },
+    }),
+    insert: (table, body, conflict, resolution) => request(table, {
+      method: 'POST', body, query: conflict ? { on_conflict: conflict } : undefined,
+      prefer: resolution && 'resolution=' + resolution,
+    }),
+    update: (table, values, body) => request(table, { method: 'PATCH', query: filters(values), body }),
+  };
   function routeStore(workflow) {
     return {
       async latest(wallet) {
@@ -62,6 +76,35 @@ export function createCircleStore({ url, serviceKey, fetcher = fetch, now = Date
   }
 
   return {
+    walletDb,
+    accounts: {
+      async get(handle) {
+        const [row] = await request('termul_circle_accounts', { query: {
+          handle_hash: 'eq.' + handle, revoked: 'eq.false', limit: 1,
+        } });
+        return row;
+      },
+      cleanup: () => rpc('termul_circle_account_cleanup', {}),
+      async insert(row, claim, deadline) {
+        await rpc('termul_circle_account_cleanup', {});
+        return rpc('termul_circle_account_issue', { p_row: row, p_claim: claim, p_claim_until: deadline });
+      },
+      async change(row, next, proof, claim, deadline) {
+        const { handle_hash, idle_until, state } = next;
+        try {
+          return await rpc('termul_circle_account_change', {
+            p_id: row.id, p_version: row.version, p_handle: row.handle_hash,
+            p_next: { handle_hash, idle_until, state }, p_proof: proof ?? null,
+            p_claim: claim ?? null, p_claim_until: deadline ?? null,
+          });
+        } catch (error) {
+          if (error.httpStatus === 409) return false;
+          throw error;
+        }
+      },
+      touch: handle => rpc('termul_circle_account_touch', { p_handle: handle }),
+      revoke: (handle, csrf) => rpc('termul_circle_account_revoke', { p_hash: handle, p_csrf_hash: csrf }),
+    },
     async session(token) {
       const [session] = await request('termul_wallet_sessions', { query: {
         token_hash: 'eq.' + hash(token), expires_at: 'gt.' + new Date(now()).toISOString(),
@@ -138,6 +181,7 @@ export function createCircleStore({ url, serviceKey, fetcher = fetch, now = Date
       },
       purgeExpired() {
         return Promise.all([
+          rpc('termul_circle_account_cleanup', {}),
           request('termul_circle_reviews', {
             method: 'DELETE', query: { expires_at: 'lt.' + new Date(now() - 60 * 60_000).toISOString() },
           }),

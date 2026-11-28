@@ -265,6 +265,13 @@ export function createInvoicePilot({ circle, arc, enabled = false, paymentEnable
       };
       if (!await journal.reserve(record, { owner, reviewId, sessionHash })) throw new PilotError(409, 'An unresolved pilot attempt already exists.');
       review = null;
+      try {
+        await revalidate();
+        authorize();
+      } catch (error) {
+        await journal.update(record, { status: 'expired' });
+        throw error;
+      }
       let challengeId;
       try {
         const { data: result } = await circle.createUserTransactionContractExecutionChallenge({

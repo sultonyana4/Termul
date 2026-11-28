@@ -4,6 +4,7 @@ import test from 'node:test';
 import { encodeAbiParameters, encodeEventTopics, keccak256 } from 'viem';
 import { TERMUL_MAINNET } from '../../supabase/functions/_shared/termul-mainnet.js';
 import { invoiceAbi } from '../../experiments/circle-wallet-poc/managed-preflight.js';
+import { PilotError } from '../../experiments/circle-wallet-poc/invoice-pilot.js';
 import { createManagedCircleApi } from './managed-api.js';
 import { createCircleStore, hash } from './postgrest.js';
 import { reconcilePendingCircleAttempts } from './reconcile.js';
@@ -246,7 +247,7 @@ test('PostgREST scopes ownership using a hashed token and uses atomic reserve an
 });
 
 test('reviewable SQL defaults to deny and locks review consumption and duplicate payments', async () => {
-  const sql = await readFile(new URL('../../supabase/migrations/20261124142000_termul_circle_managed_v1.sql', import.meta.url), 'utf8');
+  const sql = await readFile(new URL('../../supabase/migrations/20261128062009_termul_circle_managed_v1.sql', import.meta.url), 'utf8');
   assert.match(sql, /termul_circle_reviews enable row level security/);
   assert.match(sql, /termul_circle_attempts enable row level security/);
   assert.match(sql, /revoke all .* from public, anon, authenticated, service_role/);
@@ -301,5 +302,41 @@ test('hosted LI.FI rejects new admission and projects only the verified walletâ€
   assert.equal(result.routes[0].review, undefined);
   f.revoke();
   assert.equal((await enabled(request({ action: 'lifi-status' }))).status, 401);
+  assert.equal(f.count(), 0);
+});
+
+test('persistent managed API derives wallet and credential from the account and rechecks revocation before requesting a challenge', async () => {
+  const f = fixture();
+  const cookie = '__Host-termul_account=' + 'cd'.repeat(32);
+  const csrf = 'ef'.repeat(32);
+  let accessCount = 0;
+  let revokeAfterReserve = false;
+  const accountSessions = {
+    async access(header, submittedCsrf) {
+      assert.equal(header, cookie);
+      if (submittedCsrf !== csrf) throw new PilotError(403, 'Invalid CSRF');
+      accessCount++;
+      if (revokeAfterReserve && f.getRecord()) {
+        throw new PilotError(401, 'Session revoked');
+      }
+      return {
+        wallet: { address: walletAddress, id: walletId }, auth: { userToken: 'mock-circle-user-token' },
+        proof: { hash: hash(token), verifiedAt: clock },
+      };
+    },
+  };
+  const api = f.build({ allowExecution: true, accountSessions });
+  const call = (input, requestCsrf = csrf) => api(new Request('https://termul.xyz/api/termul-circle-managed', {
+    method: 'POST', body: JSON.stringify(input),
+    headers: { Origin: 'https://termul.xyz', 'Content-Type': 'application/json', Cookie: cookie, 'X-Termul-CSRF': requestCsrf },
+  }));
+  assert.equal((await call(creation, 'invalid')).status, 403);
+  assert.equal((await call({ ...creation, userToken: 'client-token' })).status, 400);
+  const review = await (await call(creation)).json();
+  assert.ok(review.review.reviewId);
+  revokeAfterReserve = true;
+  const execution = await call({ action: 'execute', reviewId: review.review.reviewId, confirmed: true });
+  assert.notEqual(execution.status, 200);
+  assert.ok(accessCount >= 4);
   assert.equal(f.count(), 0);
 });

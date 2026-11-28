@@ -46,7 +46,7 @@ export function createWalletSession({ getWallet, getProvider, url, origin, fetch
       const record = JSON.parse(globalThis.sessionStorage?.getItem(storageKey) ?? 'null');
       if (record?.url === url && /^[a-f0-9]{64}$/.test(record.token) && /^0x[a-f0-9]{40}$/.test(record.address)
         && Number.isFinite(record.expires) && Number.isFinite(record.verifiedAt)
-        && record.expires > Date.now() && record.verifiedAt <= Date.now() && record.verifiedAt >= Date.now() - 12 * 60_000) return record;
+        && record.expires > Date.now() && record.verifiedAt <= Date.now() && record.verifiedAt >= Date.now() - 24 * 60 * 60_000) return record;
     } catch { /* Tab storage may be disabled. */ }
     return null;
   };
@@ -78,7 +78,7 @@ export function createWalletSession({ getWallet, getProvider, url, origin, fetch
     clearTimeout(expiryTimer);
     current = next;
     save(next);
-    expiryTimer = setTimeout(invalidate, Math.min(12 * 60_000, next.expires - Date.now()));
+    expiryTimer = setTimeout(invalidate, Math.min(24 * 60 * 60_000, next.expires - Date.now()));
     onChange();
   };
   const restore = async () => {

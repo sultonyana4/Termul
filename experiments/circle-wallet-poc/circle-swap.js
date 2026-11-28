@@ -274,6 +274,13 @@ export function createCircleSwap({ arc, circle, journal, enabled = false, allowA
       };
       review = undefined;
       if (!await journal.reserve(record, { owner, reviewId, sessionHash })) fail(409, 'A prior Circle attempt still needs reconciliation.');
+      try {
+        await revalidate();
+        authorize();
+      } catch (error) {
+        await journal.update(record, { status: 'expired' });
+        throw error;
+      }
       let challengeId;
       try {
         const result = await circle.createUserTransactionContractExecutionChallenge({

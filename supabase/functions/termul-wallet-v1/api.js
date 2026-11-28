@@ -104,7 +104,7 @@ export function walletApi({ db, createSiweMessage, parseSiweMessage, verifyEOA, 
     return { ...old[0], tx_hash: old.length === 1 ? old[0].tx_hash : null, legacy: true };
   };
 
-  return async (request) => {
+  return async (request, { accountSession, revalidate } = {}) => {
     if (request.headers.get('Origin') !== deployment.origin) return response(403, { error: 'Origin rejected.' });
     if (request.method === 'OPTIONS') return response(204, null, true);
     if (request.method !== 'POST') return response(405, { error: 'Method rejected.' }, true);
@@ -147,12 +147,12 @@ export function walletApi({ db, createSiweMessage, parseSiweMessage, verifyEOA, 
           || message.address?.toLowerCase() !== challenge.wallet_address) fail(401, 'Invalid wallet challenge.');
         if (!await verifyEOA(challenge.wallet_address, input.message, input.signature)) fail(401, 'Wallet signature verification failed.');
         const sessionToken = randomToken();
-        const confirmed = await db.rpc('termul_wallet_confirm_v1', {
+        const confirmed = await db.rpc('termul_wallet_confirm_v2', {
           p_challenge: challengeHash, p_message: messageHash, p_wallet: challenge.wallet_address, p_session: await digest(sessionToken),
         });
         if (!confirmed) fail(401, 'Challenge expired or already used.');
         return response(200, { sessionToken, walletAddress: challenge.wallet_address,
-          expiresAt: new Date(now() + 12 * 60_000).toISOString() }, true);
+          expiresAt: new Date(now() + 24 * 60 * 60_000).toISOString() }, true);
       }
 
       // Payment links are deliberately shareable: disclose only the intended
@@ -181,7 +181,7 @@ export function walletApi({ db, createSiweMessage, parseSiweMessage, verifyEOA, 
       }
 
       await limited('session:global', 1000);
-      const session = await sessionFor(request, input);
+      const session = accountSession ?? await sessionFor(request, input);
       const wallet = session.wallet_address;
       if (action === 'logout') {
         await db.update('termul_wallet_sessions', { token_hash: session.hash }, { revoked_at: new Date(now()).toISOString() });
@@ -197,6 +197,7 @@ export function walletApi({ db, createSiweMessage, parseSiweMessage, verifyEOA, 
       if (action === 'save_profile') {
         const display_name = text(input.displayName, 40);
         if (!display_name) fail(400, 'Enter a display name.');
+        await revalidate?.();
         await db.insert('termul_wallet_profiles', { wallet_address: wallet, display_name }, 'wallet_address', 'merge-duplicates');
         return response(200, { profile: { display_name } }, true);
       }
@@ -228,6 +229,7 @@ export function walletApi({ db, createSiweMessage, parseSiweMessage, verifyEOA, 
         if (!await verifyCreation({ merchant, invoiceId, txHash, amount: BigInt(input.amountNative), expiresAt: BigInt(input.expiresAt) })) {
           fail(422, 'The invoice creation receipt could not be verified.');
         }
+        await revalidate?.();
         await db.insert('termul_wallet_invoices', details, 'chain_id,contract_address,merchant_address,invoice_id', 'ignore-duplicates');
         const [invoice] = await db.read('termul_wallet_invoices', { ...key, invoice_id: invoiceId }, INVOICE_FIELDS, 1);
         return response(200, { invoice }, true);
@@ -239,17 +241,20 @@ export function walletApi({ db, createSiweMessage, parseSiweMessage, verifyEOA, 
       if (action === 'reserve_payment_attempt') {
         if (await getAttempt(key)) fail(409, 'A prior wallet submission still needs reconciliation.');
         const attempt = crypto.randomUUID();
+        await revalidate?.();
         if (!await db.rpc('termul_wallet_reserve_v1', { p_merchant: merchant, p_invoice: id, p_payer: wallet, p_attempt: attempt })) {
           fail(409, 'A prior wallet submission still needs reconciliation.');
         }
         return response(200, { attemptId: attempt }, true);
       }
       if (action === 'save_payment_attempt') {
+        await revalidate?.();
         await db.update('termul_wallet_payment_attempts', { ...key, attempt_id: attemptId(input.attemptId), resolved_at: null },
           { tx_hash: hex32(input.transactionHash), updated_at: new Date(now()).toISOString() });
         return response(200, { ok: true }, true);
       }
       if (action === 'clear_payment_attempt') {
+        await revalidate?.();
         const resolved_at = new Date(now()).toISOString();
         if (input.attemptId) {
           await db.update('termul_wallet_payment_attempts', { ...key, attempt_id: attemptId(input.attemptId), resolved_at: null }, { resolved_at });

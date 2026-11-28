@@ -8,6 +8,7 @@ import { hash } from './postgrest.js';
 
 import { deny, json, readJson, requireTermulOrigin } from './http.js';
 const common = ['action', 'userToken'];
+const transferReads = new Set(['bridge-status', 'bridge-history', 'lifi-status', 'lifi-history']);
 const actions = {
   review: ['kind', 'invoiceId', 'merchant', 'amountBase', 'expiresAt'],
   execute: ['reviewId', 'confirmed'],
@@ -22,12 +23,12 @@ const actions = {
   'bridge-status': [], 'bridge-history': [], 'bridge-close': [],
 };
 
-const historyItem = ({ kind, phase, status, invoiceId, merchant, amountBase, transactionHash, createdAt, gasUsed, costUsdc, verificationSource, allowanceValue, anyToken, assets, from, to }) =>
+export const historyItem = ({ kind, phase, status, invoiceId, merchant, amountBase, transactionHash, createdAt, gasUsed, costUsdc, verificationSource, allowanceValue, anyToken, assets, from, to }) =>
   ({ kind, phase, status, invoiceId, merchant, amountBase, transactionHash, createdAt, gasUsed, costUsdc, verificationSource, allowanceValue, anyToken, from, to,
     assets: swapDisplayAssets(assets) });
 
 export function createManagedCircleApi({ circle, arc, store, enabled = false, allowExecution = false, allowArcSwap = false, allowArcAnyToken = false,
-  maxArcSwapNetworkFeeUsdc, anyTokenFetcher, lifiOptions, base, loadPolicy, now = Date.now, network }) {
+  maxArcSwapNetworkFeeUsdc, anyTokenFetcher, lifiOptions, base, loadPolicy, now = Date.now, network, accountSessions }) {
   const pilot = enabled && createInvoicePilot({ circle, arc, appEnabled: allowExecution, paymentEnabled: allowExecution,
     journal: store.journal, reviews: store.reviews, now, network });
 
@@ -41,16 +42,32 @@ export function createManagedCircleApi({ circle, arc, store, enabled = false, al
 
   return async function handle(request) {
     if (!enabled) return json({ error: 'Circle managed invoices are disabled.' }, 404);
+    let managedToken;
     try {
       requireTermulOrigin(request);
       const bearer = /^Bearer ([a-f0-9]{64})$/.exec(request.headers.get('authorization') ?? '')?.[1];
-      if (!bearer) deny(401, 'A wallet ownership session is required.');
-      const session = await store.session(bearer);
-      if (!session?.wallet_address) deny(401, 'Verify control of the selected wallet.');
+      const header = request.headers.get('cookie');
+      const csrf = request.headers.get('x-termul-csrf');
       const input = await readJson(request);
+      if (accountSessions && transferReads.has(input?.action)) {
+        if (Object.keys(input).length !== 1) deny(400, 'Invalid Circle request.');
+        const { wallet, auth } = await accountSessions.access(header, csrf, { optionalCredentials: true });
+        if (!await store.rate('circle:' + wallet.address.toLowerCase(), 24)) deny(429, 'Too many requests. Try again shortly.');
+        const [workflow, operation] = input.action.split('-');
+        const transfers = workflow === 'bridge' ? bridge : lifi;
+        if (!(workflow === 'bridge' ? store.bridges : store.lifi)) deny(403, 'Transfer recovery storage is unavailable.');
+        const body = await transfers[operation]({ wallet, userToken: auth?.userToken });
+        await accountSessions.access(header, csrf);
+        return json(body);
+      }
+      const bound = accountSessions && await accountSessions.access(header, csrf, { wallet: true });
+      if (!bound && !bearer) deny(401, 'A wallet ownership session is required.');
+      const session = bound ? { wallet_address: bound.wallet.address.toLowerCase(),
+        verified_at: new Date(bound.proof.verifiedAt).toISOString() } : await store.session(bearer);
+      if (!session?.wallet_address) deny(401, 'Verify control of the selected wallet.');
       if (!input || typeof input !== 'object' || !Object.hasOwn(actions, input.action)
         || Object.keys(input).some(key => !common.includes(key) && !actions[input.action].includes(key))
-        || typeof input.userToken !== 'string' || !input.userToken || input.userToken.length > 4096) deny(400, 'Invalid Circle request.');
+        || (bound ? Object.hasOwn(input, 'userToken') : typeof input.userToken !== 'string' || !input.userToken || input.userToken.length > 4096)) deny(400, 'Invalid Circle request.');
       if (input.action === 'review' && !['payment', 'app-creation'].includes(input.kind)) deny(400, 'Invalid invoice operation.');
       if (['bridge-review', 'bridge-execute', 'lifi-review', 'lifi-execute'].includes(input.action)) {
         deny(403, 'New Circle transactions are available on Arc Mainnet only. You can still check previous transfers.');
@@ -62,8 +79,9 @@ export function createManagedCircleApi({ circle, arc, store, enabled = false, al
       if (input.action.startsWith('lifi-') && !store.lifi) deny(403, 'Circle LI.FI storage is unavailable.');
       if (['execute', 'swap-execute'].includes(input.action) && (!allowExecution || !isUuid(input.reviewId) || input.confirmed !== true)) deny(403, 'Managed execution requires an active review and explicit approval.');
       if (!await store.rate('circle:' + session.wallet_address, 24)) deny(429, 'Too many requests. Try again shortly.');
+      const userToken = managedToken = bound?.auth.userToken ?? input.userToken;
       const getSelectedWallet = async () => {
-        const response = await circle.listWallets({ userToken: input.userToken, blockchain: 'ARC', pageSize: 50 });
+        const response = await circle.listWallets({ userToken, blockchain: 'ARC', pageSize: 50 });
         const wallets = response.data?.wallets;
         if (!Array.isArray(wallets) || wallets.length >= 50) deny(409, 'Circle wallet selection is unavailable.');
         const candidates = wallets.filter(w => w?.blockchain === 'ARC' && w.accountType === 'EOA');
@@ -73,14 +91,24 @@ export function createManagedCircleApi({ circle, arc, store, enabled = false, al
         return { id: wallet.id, address: getAddress(wallet.address) };
       };
       const wallet = await getSelectedWallet();
-      const owner = hash(bearer + ':' + input.userToken);
+      if (bound && wallet.id !== bound.wallet.id) deny(403, 'The Circle wallet changed.');
+      const sessionHash = bound?.proof.hash ?? hash(bearer);
+      const owner = hash((bound ? sessionHash : bearer) + ':' + userToken);
       const authorize = () => {
         const verifiedAt = Date.parse(session.verified_at);
         if (!Number.isFinite(verifiedAt) || verifiedAt > now() || now() - verifiedAt >= 5 * 60_000) deny(401, 'Verify control of your wallet again.');
       };
-      const options = { wallet, userToken: input.userToken, owner, sessionHash: hash(bearer), authorize, async revalidate() {
-        const [current, currentWallet] = await Promise.all([store.session(bearer), getSelectedWallet()]);
-        if (current?.wallet_address !== session.wallet_address || currentWallet.id !== wallet.id) deny(401, 'The wallet session changed.');
+      const options = { wallet, userToken, owner, sessionHash, authorize, async revalidate() {
+        const currentWallet = await getSelectedWallet();
+        if (bound) {
+          const current = await accountSessions.access(header, csrf, { wallet: true });
+          if (current.proof.hash !== sessionHash || current.auth.userToken !== userToken || current.wallet.id !== wallet.id) {
+            deny(401, 'The wallet session changed.');
+          }
+        } else if ((await store.session(bearer))?.wallet_address !== session.wallet_address) {
+          deny(401, 'The wallet session changed.');
+        }
+        if (currentWallet.id !== wallet.id) deny(401, 'The wallet session changed.');
         return currentWallet;
       } };
       if (input.action === 'lifi-status') return json(await lifi.status(options));
@@ -103,7 +131,12 @@ export function createManagedCircleApi({ circle, arc, store, enabled = false, al
       return json(await pilot.execute({ ...options, reviewId: input.reviewId, confirmed: input.confirmed }));
     } catch (error) {
       if (error instanceof PilotError) return json({ error: error.message, code: error.code, feeChanges: error.feeChanges }, error.status);
-      if ([155103, 155104, 155105, 155718].includes(error?.code)) return json({ error: 'Circle session is invalid or expired.' }, 401);
+      if ([155103, 155104, 155105, 155718].includes(Number(error?.code))) {
+        if (accountSessions && managedToken) {
+          await accountSessions.rejectCredential(request.headers.get('cookie'), request.headers.get('x-termul-csrf'), managedToken).catch(() => {});
+        }
+        return json({ error: 'Circle session is invalid or expired.', ...(accountSessions && { code: 'WALLET_CREDENTIAL_REQUIRED' }) }, 401);
+      }
       return json({ error: 'Circle managed transactions are temporarily unavailable.' }, 502);
     }
   };

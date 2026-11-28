@@ -309,19 +309,20 @@ function showToast(message){const toast=$('#toast');$('#toast-text').textContent
 function escapeHtml(value){return String(value??'').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]))}
 function formatDate(value){if(!value)return 'Not set';const date=new Date(value.length===10?`${value}T12:00:00`:value);return Number.isNaN(date.getTime())?'Not set':date.toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric'})}
 function formatTimestamp(value){const date=new Date(value);return Number.isNaN(date.getTime())?'':date.toLocaleString('en-US',{month:'short',day:'numeric',year:'numeric',hour:'numeric',minute:'2-digit'})}
-const hasMerchantAccess=()=>connectedWallet?.chainId===5042&&Boolean(window.termulWallet?.session.isAuthenticated());
+const hasWalletProof=()=>connectedWallet?.chainId===5042&&Boolean(window.termulWallet?.session.isAuthenticated());
+const hasMerchantAccess=()=>connectedWallet?.chainId===5042&&Boolean(window.termulWallet?.session.hasAccountAccess?.()??hasWalletProof());
 function navigate(target){
  const changed=target!==currentView;
  currentView=target;
  const authorized=hasMerchantAccess();
  const paymentRoute=target==='payment'&&(Boolean(selectedInvoice)||sharedInvoiceLink);
- const gated=target==='create'&&!authorized;
+ const gated=target==='create'&&!hasWalletProof();
  $('#workspace').classList.toggle('hidden',paymentRoute);
  $('#payment').classList.toggle('hidden',!paymentRoute);
  $('#welcome-view').classList.toggle('hidden',target!=='dashboard'||authorized);
  $('#workspace-access').classList.toggle('hidden',!gated);
  $('#dashboard-view').classList.toggle('hidden',!authorized||target!=='dashboard');
- $('#create-view').classList.toggle('hidden',target!=='create'||!authorized);
+ $('#create-view').classList.toggle('hidden',target!=='create'||gated);
  $('#swap-view').classList.toggle('hidden',target!=='swap');
  if(changed)document.scrollingElement?.scrollTo?.(0,0);
  window.termulSwapTabsChanged?.(target==='swap');
@@ -392,11 +393,11 @@ const accountDialog=$('#account-dialog');
 let verifyingWallet=null;
 function renderProfile(){
  const address=connectedWallet?.address;
- const verified=hasMerchantAccess();
+ const verified=hasWalletProof()&&!window.termulWallet?.session.walletReauthenticationRequired?.();
  const onMainnet=connectedWallet?.chainId===5042;
  $('#profile-name').textContent=savedProfileName||'Wallet account';
  $('#account-address').textContent=address||'';
- $('#account-access').textContent=verified?'Wallet verified.':onMainnet?'Verify your wallet to manage your invoices and display name.':'Switch to Arc Mainnet for account settings.';
+ $('#account-access').textContent=verified?'Wallet verified.':hasMerchantAccess()?'Your Termul account is still signed in. Verify your wallet to continue securely.':onMainnet?'Verify your wallet to manage your invoices and display name.':'Switch to Arc Mainnet for account settings.';
  $('#display-name-form').classList.toggle('hidden',!verified);
  $('#account-verify-wallet').classList.toggle('hidden',verified||!onMainnet);
  $('#switch-wallet-network').classList.toggle('hidden',!address||onMainnet);
@@ -462,7 +463,7 @@ $$('[data-wallet-menu]').forEach(button=>button.addEventListener('click',()=>{
 }));
 $('#sign-out').addEventListener('click',async()=>{
  try{await window.termulWallet?.disconnect()}
- catch{showToast('Could not disconnect your wallet. Try again.')}
+ catch(error){showToast(error.message||'Could not disconnect your wallet. Try again.')}
 });
 accountDialog.addEventListener('close',()=>{
  if(!connectedWallet)($('#workspace').classList.contains('hidden')?$('#payment .brand'):$('#connect-wallet')).focus();

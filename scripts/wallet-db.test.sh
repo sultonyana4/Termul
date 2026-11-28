@@ -255,3 +255,63 @@ single_winner "$lifi_claim" "$lifi_claim"
 "$pgbin/pg_ctl" -D "$work/db" -m fast -o "-k $work -c listen_addresses='' -p 55362" restart >/dev/null
 test "$(db -At -c "select state||':'||revision from public.termul_circle_bridges where id='006767cc-5236-48da-8db9-2b17834e2e49'")" = submitting:1
 printf 'Concurrent LI.FI step reservation survived a PostgreSQL restart with one winner.\n'
+
+db >/dev/null <<'SQL'
+do $$
+begin
+  if not (select relrowsecurity from pg_class where oid = 'public.termul_circle_accounts'::regclass)
+    or has_table_privilege('anon','public.termul_circle_accounts','SELECT')
+    or has_table_privilege('authenticated','public.termul_circle_credential_claims','SELECT')
+    or has_function_privilege('anon','public.termul_circle_account_touch(text)','EXECUTE')
+  then raise exception 'Persistent account privilege mismatch'; end if;
+end $$;
+
+set role service_role;
+do $$
+declare
+  account uuid := gen_random_uuid();
+  old_handle text := repeat('3', 64);
+  new_handle text := repeat('4', 64);
+  proof text := repeat('5', 64);
+  credential text := repeat('6', 64);
+  csrf text := repeat('8', 64);
+  tick bigint := floor(extract(epoch from statement_timestamp()) * 1000);
+  account_state jsonb;
+  issue jsonb;
+  change jsonb;
+begin
+  account_state := jsonb_build_object('wallet', jsonb_build_object('address','0x'||repeat('c',40)), 'csrfHash', csrf);
+  issue := jsonb_build_object('id', account, 'handle_hash', old_handle, 'state', account_state);
+  if not public.termul_circle_account_issue(issue, credential, tick + 3600000)
+    or public.termul_circle_account_issue(issue, credential, tick + 3600000)
+    then raise exception 'Credential issue/replay mismatch'; end if;
+  if not exists (select 1 from public.termul_circle_accounts where id = account
+      and absolute_until - idle_until = 23 * 86400000::bigint)
+    then raise exception 'Account deadlines were not set by PostgreSQL'; end if;
+
+  change := jsonb_build_object('handle_hash', new_handle, 'idle_until', tick + 1209600000, 'state', account_state);
+  if not public.termul_circle_account_change(account, 0, old_handle, change, proof)
+    or public.termul_circle_account_change(account, 0, old_handle, change, proof)
+    then raise exception 'Stale rotation accepted'; end if;
+  if not exists (select 1 from public.termul_wallet_sessions where token_hash = proof and circle_account_id = account
+      and round(extract(epoch from (expires_at - verified_at))) = 86400)
+    then raise exception '24-hour proof was not linked'; end if;
+
+  update public.termul_circle_accounts set idle_until = tick + 1000 where id = account;
+  if not public.termul_circle_account_touch(new_handle) then raise exception 'Eligible touch rejected'; end if;
+  if not exists (select 1 from public.termul_circle_accounts where id = account and idle_until > tick + 604799000)
+    then raise exception 'Eligible touch failed'; end if;
+  if public.termul_circle_account_revoke(old_handle, repeat('9',64)) then raise exception 'Incorrect CSRF accepted'; end if;
+  if not public.termul_circle_account_revoke(old_handle, csrf) then raise exception 'Rotated handle logout failed'; end if;
+  if public.termul_circle_account_touch(new_handle)
+    or public.termul_circle_account_change(account, 1, new_handle, change)
+    or exists (select 1 from public.termul_wallet_sessions where token_hash = proof and revoked_at is null)
+    then raise exception 'Revocation scope or race failed'; end if;
+
+  update public.termul_circle_accounts set idle_until = tick - 1 where id = account;
+  perform public.termul_circle_account_cleanup();
+  if exists (select 1 from public.termul_circle_accounts where id = account)
+    then raise exception 'Expired account cleanup failed'; end if;
+end $$;
+SQL
+printf 'Persistent account PostgreSQL issue, credential replay, grants, touch, rotation, linked SIWE revocation, and cleanup passed.\n'

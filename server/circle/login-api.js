@@ -7,6 +7,7 @@ import { PilotError } from '../../experiments/circle-wallet-poc/invoice-pilot.js
 import { isUuid } from '../../experiments/circle-wallet-poc/pilot-reconciliation.js';
 import { deny, json, readJson, requireTermulOrigin } from './http.js';
 import { createHostedSessionVault } from './session-vault.js';
+import { accountActions } from './account-session.js';
 import { hash } from './postgrest.js';
 
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -23,7 +24,7 @@ function signRequestKey(token) {
     value.slice(17, 20) + '-' + value.slice(20, 32);
 }
 
-export function createCircleLoginApi({ circle, store, appId, enabled = false, allowedEmails = [], allowInitialization = false, allowManaged = false, allowArcSwap = false, allowArcAnyToken = false, allowTransferRecovery = false, sessionKey, now = Date.now }) {
+export function createCircleLoginApi({ circle, store, appId, enabled = false, allowedEmails = [], allowInitialization = false, allowManaged = false, allowArcSwap = false, allowArcAnyToken = false, allowTransferRecovery = false, sessionKey, accountSessions, now = Date.now }) {
   const restricted = allowedEmails.length > 0;
   const approved = new Set(allowedEmails.map(email => email.trim().toLowerCase()).filter(email => email && emailPattern.test(email)));
   const initialization = allowInitialization && store?.initialization ? createOperations({
@@ -43,10 +44,17 @@ export function createCircleLoginApi({ circle, store, appId, enabled = false, al
     if (!enabled || !isUuid(appId) || (restricted && !approved.size)) return json({ error: 'Circle email access is disabled.' }, 404);
     if (request.method === 'GET' && request.headers.get('sec-fetch-site') !== 'cross-site') return json({ appId, managed: allowManaged === true,
       arcSwap: allowManaged && allowArcSwap, ...(allowManaged && allowArcSwap && allowArcAnyToken && { arcAnyToken: true }),
-      transferRecovery: allowTransferRecovery === true, initialization: Boolean(initialization) });
+      transferRecovery: allowTransferRecovery === true, initialization: Boolean(initialization), ...(accountSessions && { persistentAccounts: true }) });
     try {
       requireTermulOrigin(request);
       const input = await readJson(request);
+      if (accountSessions && accountActions.has(input?.action)) {
+        const limit = ['account-login', 'account-sign', 'account-verify', 'account-credentials'].includes(input.action) ? 120 : 1200;
+        if (!await store.rate('circle-account:' + input.action, limit)) deny(429, 'Try again shortly.');
+        const result = await accountSessions.handle(input, request.headers.get('cookie'), request.headers.get('x-termul-csrf'));
+        return json(result.body, result.status, result.cookie && { 'Set-Cookie': result.cookie });
+      }
+      if (accountSessions && ['remember', 'restore', 'forget', 'sign'].includes(input?.action)) deny(400, 'Use the Termul account session.');
       if (!input || !Object.hasOwn(actions, input.action) ||
         Object.keys(input).some(key => key !== 'action' && !actions[input.action].includes(key))) deny(400, 'Invalid Circle request.');
       if (['remember', 'restore', 'forget'].includes(input.action)) {
@@ -103,7 +111,7 @@ export function createCircleLoginApi({ circle, store, appId, enabled = false, al
       if (!isUuid(result.data?.challengeId)) throw new Error('Unexpected Circle signing response.');
       return json({ challengeId: result.data.challengeId });
     } catch (error) {
-      if (error instanceof PilotError || error instanceof LocalError) return json({ error: error.message }, error.status);
+      if (error instanceof PilotError || error instanceof LocalError) return json({ error: error.message, code: error.code }, error.status);
       if ([155103, 155104, 155105, 155718].includes(error?.code)) return json({ error: 'Circle session is invalid or expired.' }, 401);
       return json({ error: 'Circle email access is temporarily unavailable.' }, 502);
     }

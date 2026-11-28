@@ -110,7 +110,7 @@ export function createCircleLifi({ circle, store, enabled = false, loadPolicy, c
     const client = clients[plan.fromChain];
     const network = lifiNetworks[plan.fromChain];
     let hint = step.providerHash, rejected = false;
-    if (context && !hint) {
+    if (context?.userToken && !hint) {
       try {
         const match = await lookupPilotTransaction(circle, {
           blockchain: network.code, walletId: route.sourceWalletId, walletAddress: route.walletAddress, target: step.target, idempotencyKey: step.key,

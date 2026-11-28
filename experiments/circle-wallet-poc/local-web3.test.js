@@ -33,6 +33,43 @@ test('localhost Web3 uses origin-bound, single-use SIWE with isolated sessions a
   await api({ ...restore, action: 'logout' }, bearer);
   await assert.rejects(api(restore, bearer), { status: 401 });
   const expiring = await login();
-  clock += 12 * 60_000;
+  clock += 24 * 60 * 60_000 - 1;
+  assert.equal((await api(restore, expiring)).address, wallet.address.toLowerCase());
+  clock++;
   await assert.rejects(api(restore, expiring), { status: 401 });
+});
+
+test('localhost External Web3 proof survives a backend reopen until the 24-hour boundary', async t => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const { openAccountStore } = await import('./account-store.js');
+  const directory = await mkdtemp(join(tmpdir(), 'termul-external-proof-'));
+  const file = join(directory, 'auth.sqlite');
+  let storage = openAccountStore(file);
+  t.after(async () => {
+    storage.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const signer = privateKeyToAccount(generatePrivateKey());
+  let clock = 1_800_000_000_000;
+  const makeApi = () => createLocalWeb3({
+    arc: { getChainId: () => 5042, getCode: () => undefined },
+    origin: 'http://localhost:5173', metadata: { request: proof => proof.address },
+    now: () => clock, proofs: storage.externalProofs,
+  });
+  let api = makeApi();
+  const address = { walletAddress: signer.address };
+  const challenge = await api({ action: 'challenge', ...address });
+  const { sessionToken } = await api({
+    action: 'verify', ...challenge, signature: await signer.signMessage({ message: challenge.message }),
+  });
+  const bearer = 'Bearer ' + sessionToken;
+  storage.close();
+  storage = openAccountStore(file);
+  api = makeApi();
+  clock += 86_400_000 - 1;
+  assert.equal(await api({ action: 'get_profile', ...address }, bearer), signer.address.toLowerCase());
+  clock++;
+  await assert.rejects(api({ action: 'get_profile', ...address }, bearer), { status: 401 });
 });

@@ -23,6 +23,78 @@ export function createCircleWallet({ changed, sessionChanged, production = false
   const refreshButton = document.getElementById('circle-refresh');
   let sdk, appSettings, auth, otp, wallet, verifiedUntil, sequence = 0, sessionTimer, busy = false, authRequest, managed, arcSwap, arcAnyToken, transferRecovery;
   let selection;
+  let persistent = false;
+  let account, accountTimer, proofTimer, pendingLogout, signingOut = false, enrollment, enrolling;
+  const logoutKey = 'termul.circle.logout-pending.v1';
+  const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('termul.circle.account.v1') : null;
+  const walletMessage = 'Your Termul account is still signed in. Verify your wallet to continue securely.';
+  const readActions = new Set(['get_profile', 'get_invoices', 'get_payment_attempt']);
+  const activeAccount = () => Boolean(account && !signingOut && selection);
+  const logoutMarked = () => { try { return localStorage.getItem(logoutKey) === '1'; } catch { return false; } };
+  const markLogout = value => {
+    try { if (value) localStorage.setItem(logoutKey, '1'); else localStorage.removeItem(logoutKey); } catch { /* Cross-tab messaging still works. */ }
+  };
+  function updateAccount(result) {
+    const previousProof = account?.verifiedUntil;
+    const previousReady = account?.walletReauthRequired;
+    account = { ...account, ...result };
+    delete account.auth;
+    clearTimeout(accountTimer);
+    clearTimeout(proofTimer);
+    accountTimer = setTimeout(() => void verifyAccountState(), Math.max(1000, account.expiresAt - Date.now()));
+    if (account.verifiedUntil > Date.now()) {
+      proofTimer = setTimeout(() => sessionChanged(), account.verifiedUntil - Date.now());
+    }
+    if (selection && (previousProof !== account.verifiedUntil || previousReady !== account.walletReauthRequired)) sessionChanged();
+  }
+
+  async function accountRequest(action, value = {}) {
+    const generation = sequence;
+    const response = await fetch(production ? '/api/termul-circle-login' : prefix + '/session', {
+      method: 'POST', credentials: 'same-origin', headers: {
+        'Content-Type': 'application/json', ...(account?.csrf && { 'X-Termul-CSRF': account.csrf }),
+      }, cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(15_000),
+      body: JSON.stringify({ ...value, action }),
+    });
+    const result = await response.json();
+    if (!response.ok) {
+      if (generation === sequence && result.code === 'ACCOUNT_EXPIRED') clearSelection();
+      if (generation === sequence && result.code === 'WALLET_REAUTH' && account) {
+        auth = undefined;
+        sdk?.setAuthentication({ userToken: '', encryptionKey: '' });
+        updateAccount({ walletReauthRequired: true, walletReady: false });
+      }
+      throw Object.assign(new Error(result.error || 'Your Termul session is temporarily unavailable.'), { status: response.status, code: result.code });
+    }
+    return result;
+  }
+
+  async function verifyAccountState() {
+    const snapshot = selection;
+    if (!snapshot || !account || signingOut) return;
+    try {
+      const result = await accountRequest('account-restore');
+      if (snapshot !== selection || signingOut) return;
+      if (!result.wallet || result.wallet.id !== wallet.id || result.csrf !== account.csrf) clearSelection();
+      else updateAccount(result);
+    } catch {
+      if (snapshot === selection && !signingOut) {
+        if (account.expiresAt <= Date.now()) clearSelection();
+        else accountTimer = setTimeout(() => void verifyAccountState(), 15_000);
+      }
+    }
+  }
+
+  async function ensureCredentials() {
+    const snapshot = selection;
+    const result = await accountRequest('account-credentials');
+    await loadSdk();
+    if (snapshot !== selection || !activeAccount()) throw new Error('The selected Circle wallet changed.');
+    auth = result.auth;
+    sdk.setAuthentication(auth);
+    updateAccount(result);
+    return auth;
+  }
   let vaultQueue = Promise.resolve();
   const sessionRequest = (action, value) => {
     const operation = vaultQueue.then(async () => {
@@ -39,6 +111,25 @@ export function createCircleWallet({ changed, sessionChanged, production = false
 
   async function request(action, input = {}, token = auth?.userToken) {
     try {
+      if (persistent && (action.startsWith('pilot-') || action.startsWith('swap-') || action.startsWith('bridge-') ||
+        action.startsWith('lifi-'))) {
+        if (!activeAccount()) throw new Error('Sign in to Termul again.');
+        const { walletId, walletAddress, ...terms } = input;
+        const operation = production && action.startsWith('pilot-') ? action.slice(6) : action;
+        const snapshot = selection;
+        const response = await fetch(production ? '/api/termul-circle-managed' : prefix + '/api', {
+          method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(40_000),
+          headers: { 'Content-Type': 'application/json', 'X-Termul-CSRF': account.csrf },
+          body: JSON.stringify({ ...terms, action: operation }),
+        });
+        const result = await response.json();
+        if (snapshot !== selection || !activeAccount()) throw new Error('The selected Circle wallet changed.');
+        if (!response.ok) {
+          if (result.code === 'ACCOUNT_EXPIRED') clearSelection();
+          throw Object.assign(new Error(result.error), { status: response.status, code: result.code });
+        }
+        return result;
+      }
       if (production && (action.startsWith('pilot-') || action.startsWith('swap-') || action.startsWith('bridge-') || action.startsWith('lifi-') || action === 'attempt-history')) {
         const { walletId, walletAddress, ...terms } = input;
         const operation = action === 'attempt-history' ? 'history' : action.startsWith('pilot-') ? action.slice(6) : action;
@@ -53,7 +144,7 @@ export function createCircleWallet({ changed, sessionChanged, production = false
       if (!response.ok) throw Object.assign(new Error(result.error || 'Circle Wallet is unavailable.'), { status: response.status, code: result.code });
       return result;
     } catch (error) {
-      if (error.status === 401 && token && token === auth?.userToken) {
+      if (!persistent && error.status === 401 && token && token === auth?.userToken) {
         if (error.message.startsWith('Circle session is invalid or expired')) signOut();
         else invalidate();
       }
@@ -80,6 +171,10 @@ export function createCircleWallet({ changed, sessionChanged, production = false
   }) : undefined;
 
   function invalidate() {
+    if (persistent) {
+      if (account) updateAccount({ verifiedUntil: null });
+      return;
+    }
     if (hostedSession) return hostedSession.invalidate();
     const wasVerified = Boolean(verifiedUntil);
     clearTimeout(sessionTimer);
@@ -87,25 +182,82 @@ export function createCircleWallet({ changed, sessionChanged, production = false
     if (wasVerified) sessionChanged();
   }
 
-  function signOut() {
-    const token = auth?.userToken;
-    hostedSession?.invalidate();
+  function clearSelection() {
     const wasSelected = Boolean(selection);
     sequence++;
     clearTimeout(sessionTimer);
+    clearTimeout(accountTimer);
+    clearTimeout(proofTimer);
     verifiedUntil = 0;
     auth = undefined;
     otp = undefined;
+    enrollment = undefined;
     wallet = undefined;
     selection = undefined;
+    account = undefined;
     authRequest = undefined;
+    signingOut = false;
+    sdk?.setAuthentication({ userToken: '', encryptionKey: '' });
     sdk?.updateConfigs({ appSettings });
-    void sessionRequest('forget').catch(() => {});
-    if (!production && token) void request('logout', {}, token).catch(() => {});
+    if (persistent) document.getElementById('sdkIframe')?.remove();
     if (wasSelected) changed();
   }
 
-  const ownsSession = () => hostedSession ? hostedSession.isAuthenticated() : Boolean(selection && verifiedUntil > Date.now());
+  function freezeAccount() {
+    signingOut = true;
+    sequence++;
+    auth = undefined;
+    otp = undefined;
+    enrollment = undefined;
+    sdk?.setAuthentication({ userToken: '', encryptionKey: '' });
+    sdk?.updateConfigs({ appSettings });
+    document.getElementById('sdkIframe')?.remove();
+    sessionChanged();
+  }
+
+  function signOut() {
+    if (!persistent) {
+      const token = auth?.userToken;
+      hostedSession?.invalidate();
+      clearSelection();
+      void sessionRequest('forget').catch(() => {});
+      if (!production && token) void request('logout', {}, token).catch(() => {});
+      return;
+    }
+    if (pendingLogout) return pendingLogout;
+    markLogout(true);
+    freezeAccount();
+    channel?.postMessage('logout-pending');
+    pendingLogout = (async () => {
+      try {
+        await enrolling?.catch(() => {});
+        if (!account?.csrf) account = await accountRequest('account-restore');
+        await accountRequest('account-logout');
+        markLogout(false);
+        clearSelection();
+        channel?.postMessage('logout');
+      } catch {
+        throw new Error('Termul could not confirm sign-out. Try signing out again.');
+      } finally {
+        pendingLogout = undefined;
+      }
+    })();
+    return pendingLogout;
+  }
+
+  window.addEventListener('storage', event => {
+    if (event.key === logoutKey && event.newValue === '1' && persistent && account && !signingOut) freezeAccount();
+  });
+
+  if (channel) channel.onmessage = ({ data }) => {
+    if (!persistent || !account) return;
+    if (data === 'logout-pending' && !signingOut) freezeAccount();
+    if (data === 'logout') clearSelection();
+    if (data === 'account-updated') void verifyAccountState();
+  };
+
+  const ownsSession = () => persistent ? Boolean(activeAccount() && account.verifiedUntil > Date.now()) :
+    hostedSession ? hostedSession.isAuthenticated() : Boolean(selection && verifiedUntil > Date.now());
   function setLocalProof(until) {
     if (!Number.isFinite(until) || until <= Date.now() || until > Date.now() + 5 * 60_000) return;
     verifiedUntil = until;
@@ -113,7 +265,25 @@ export function createCircleWallet({ changed, sessionChanged, production = false
     sessionTimer = setTimeout(invalidate, verifiedUntil - Date.now());
     sessionChanged();
   }
-  function useWallet(result, { restored = false } = {}) {
+  async function useWallet(result, { restored = false } = {}) {
+    if (persistent && !restored) {
+      const generation = sequence;
+      const pending = accountRequest('account-login', enrollment);
+      enrolling = pending;
+      let record;
+      try { record = await pending; }
+      finally { if (enrolling === pending) enrolling = undefined; }
+      if (generation !== sequence || signingOut) return;
+      enrollment = undefined;
+      updateAccount(record);
+      channel?.postMessage('account-updated');
+      result = record.wallet;
+      if (selection && wallet?.id === result.id) {
+        login.close();
+        sessionChanged();
+        return;
+      }
+    }
     if (!result || result.blockchain !== 'ARC' || result.accountType !== 'EOA') throw new Error('An Arc EOA is required.');
     wallet = result;
     selection = {
@@ -122,12 +292,13 @@ export function createCircleWallet({ changed, sessionChanged, production = false
         arcAnyToken: arcSwap === true && arcAnyToken === true, transferRecovery, exchange: false, injectedProvider: false }),
     };
     login.close();
-    if (!restored) void sessionRequest('remember', auth).catch(() => {});
+    if (!persistent && !restored) void sessionRequest('remember', auth).catch(() => {});
     changed();
   }
 
   async function refresh() {
     const generation = sequence;
+    if (persistent && account && enrollment) return useWallet(wallet);
     const state = await request('initialization-status');
     if (generation !== sequence) return;
     if (state.wallet) return useWallet(state.wallet);
@@ -153,6 +324,7 @@ export function createCircleWallet({ changed, sessionChanged, production = false
         return;
       }
       auth = { userToken: result.userToken, encryptionKey: result.encryptionKey };
+      if (persistent) enrollment = { ...auth, refreshToken: result.refreshToken, deviceId: otp.deviceId };
       otp = undefined;
       sdk.updateConfigs({ appSettings });
       sdk.setAuthentication(auth);
@@ -198,7 +370,12 @@ export function createCircleWallet({ changed, sessionChanged, production = false
     return stop;
   }
 
-  function approve(challengeId) {
+  async function approve(challengeId, guard = false) {
+    if (persistent && guard) {
+      const previous = auth?.userToken;
+      const checked = await ensureCredentials();
+      if (checked.userToken !== previous || !ownsSession()) throw new Error(walletMessage);
+    }
     return new Promise((resolve, reject) => {
       const feedback = document.getElementById('transaction-dialog');
       const restore = feedback.open;
@@ -250,7 +427,43 @@ export function createCircleWallet({ changed, sessionChanged, production = false
     await refresh();
   }));
 
+  async function authenticatePersistent({ fresh = false } = {}) {
+    if (!activeAccount()) throw new Error('Sign in to Termul again.');
+    if (authRequest) return authRequest;
+    const selected = selection;
+    const pending = (async () => {
+      try {
+        await ensureCredentials();
+        if (ownsSession() && (!fresh || Date.now() - (account.verifiedUntil - 86_400_000) < 5 * 60_000)) return;
+        const challenge = await accountRequest('account-sign');
+        if (selected !== selection || !activeAccount()) throw new Error('The selected Circle wallet changed.');
+        const parsed = parseSiweMessage(challenge.message);
+        if (parsed.domain !== location.host || parsed.uri !== location.origin || parsed.chainId !== chainId ||
+          parsed.version !== '1' || !parsed.nonce || !parsed.address || !isAddressEqual(parsed.address, selected.address)) {
+          throw new Error('The wallet challenge changed.');
+        }
+        auth = challenge.auth;
+        sdk.setAuthentication(auth);
+        const modal = document.getElementById('account-dialog');
+        if (modal.open) modal.close();
+        const { data } = await approve(challenge.challengeId);
+        if (selected !== selection || !activeAccount()) throw new Error('The selected Circle wallet changed.');
+        const result = await accountRequest('account-verify', { nonceId: challenge.nonceId, message: challenge.message, signature: data?.signature });
+        if (selected === selection && activeAccount()) updateAccount(result);
+      } catch (error) {
+        if (error.code === 'WALLET_REAUTH' && selected === selection) {
+          await openLogin(true);
+          message.textContent = walletMessage;
+        }
+        throw error;
+      }
+    })();
+    authRequest = pending;
+    try { await pending; } finally { if (authRequest === pending) authRequest = undefined; }
+  }
+
   async function authenticate(options) {
+    if (persistent) return authenticatePersistent(options);
     if (hostedSession) return hostedSession.authenticate(options);
     if (ownsSession()) return;
     if (authRequest) return authRequest;
@@ -328,16 +541,29 @@ Calldata hash ${review.calldataHash}` :
     });
   }
 
+  let configRequest, sdkRequest;
+  async function loadConfig() {
+    configRequest ??= (async () => {
+      const config = await (await fetch(production ? '/api/termul-circle-login' : prefix + '/config', { cache: 'no-store' })).json();
+      if (!config.appId) throw new Error('Circle Email Login is unavailable.');
+      persistent = config.persistentAccounts === true;
+      managed = config.managed;
+      arcSwap = config.arcSwap;
+      arcAnyToken = config.arcAnyToken;
+      transferRecovery = production && config.transferRecovery === true;
+      appSettings = { appId: config.appId };
+    })().catch(error => { configRequest = undefined; throw error; });
+    return configRequest;
+  }
+
   async function loadSdk() {
-    if (sdk) return;
-    const config = await (await fetch(production ? '/api/termul-circle-login' : prefix + '/config', { cache: 'no-store' })).json();
-    if (!config.appId) throw new Error('Circle Email Login is unavailable.');
+    sdkRequest ??= initializeSdk().catch(error => { sdkRequest = undefined; throw error; });
+    return sdkRequest;
+  }
+
+  async function initializeSdk() {
+    await loadConfig();
     const { W3SSdk } = await import(/* @vite-ignore */ (production ? '/assets/termul-circle-sdk.js' : prefix + '/sdk.js'));
-    managed = config.managed;
-    arcSwap = config.arcSwap;
-    arcAnyToken = config.arcAnyToken;
-    transferRecovery = production && config.transferRecovery === true;
-    appSettings = { appId: config.appId };
     sdk = new W3SSdk({ appSettings });
     const theme = getComputedStyle(document.documentElement);
     const color = name => theme.getPropertyValue('--' + name).trim();
@@ -374,8 +600,8 @@ Calldata hash ${review.calldataHash}` :
     if (!selected?.capabilities.transferRecovery || !['poll', 'status', 'history', 'close'].includes(action)) {
       throw new Error('New Circle transactions are available on Arc Mainnet only.');
     }
-    if (action === 'poll' && !ownsSession()) return null;
-    if (action !== 'poll') await authenticate({ fresh: action === 'close' });
+    if (action === 'poll' && !(persistent ? activeAccount() : ownsSession())) return null;
+    if (action === 'close' || (!persistent && action !== 'poll')) await authenticate({ fresh: action === 'close' });
     if (selected !== selection) throw new Error('The selected wallet changed.');
     const result = await request(kind + '-' + (action === 'poll' ? 'status' : action));
     if (selected !== selection) throw new Error('The selected wallet changed.');
@@ -383,36 +609,96 @@ Calldata hash ${review.calldataHash}` :
   }
 
 
+  async function openLogin(reauthenticate = false) {
+    if (login.open || busy) return;
+    if (persistent && signingOut) {
+      try { await signOut(); } catch (error) {
+        login.showModal();
+        message.textContent = error.message;
+        return;
+      }
+    }
+    if (!reauthenticate && !persistent) signOut();
+    continueButton.hidden = true;
+    initButton.hidden = true;
+    refreshButton.hidden = true;
+    message.textContent = reauthenticate ? walletMessage : '';
+    login.showModal();
+    await runLogin(loadSdk);
+  }
+
   return {
     selection: () => selection,
     signOut,
     async open() {
-      if (login.open || busy) return;
-      signOut();
-      continueButton.hidden = true;
-      initButton.hidden = true;
-      refreshButton.hidden = true;
-      message.textContent = '';
-      login.showModal();
-      await runLogin(loadSdk);
+      await loadConfig().catch(() => {});
+      if (persistent) {
+        try {
+          const result = await accountRequest('account-restore');
+          if (result.wallet) {
+            updateAccount(result);
+            if (logoutMarked()) await signOut();
+            else if (!selection) return useWallet(result.wallet, { restored: true });
+          }
+        } catch (error) {
+          if (signingOut) {
+            login.showModal();
+            message.textContent = error.message;
+            return;
+          }
+        }
+      }
+      await openLogin(Boolean(account));
+    },
+    touch() {
+      const snapshot = selection;
+      if (!persistent || !activeAccount()) return;
+      void accountRequest('account-touch').then(result => {
+        if (snapshot === selection && activeAccount()) updateAccount({ expiresAt: Math.max(account.expiresAt, result.expiresAt) });
+      }).catch(() => {});
     },
     async restore(canRestore) {
       const generation = sequence;
       try {
+        await loadConfig();
+        if (persistent) {
+          const restored = await accountRequest('account-restore');
+          if (!restored.wallet || !canRestore() || generation !== sequence) return;
+          updateAccount(restored);
+          if (logoutMarked()) {
+            await signOut();
+            return;
+          }
+          await useWallet(restored.wallet, { restored: true });
+          return;
+        }
         const restored = await sessionRequest('restore');
         if (!restored?.wallet || !restored.auth || !canRestore() || generation !== sequence) return;
         await loadSdk();
         if (!canRestore() || generation !== sequence) return;
         sdk.setAuthentication(restored.auth);
         auth = restored.auth;
-        useWallet(restored.wallet, { restored: true });
+        await useWallet(restored.wallet, { restored: true });
         if (hostedSession) await hostedSession.restore();
         else setLocalProof(restored.verifiedUntil);
       } catch { /* Email login remains available. */ }
     },
     session: {
       authenticate, invalidate, isAuthenticated: ownsSession,
+      hasAccountAccess: () => persistent ? activeAccount() : ownsSession(),
+      walletReauthenticationRequired: () => persistent && account?.walletReauthRequired === true,
       async request(metadataAction, payload, expectedAddress) {
+        if (persistent) {
+          const snapshot = selection;
+          if (!activeAccount() || (expectedAddress && !isAddressEqual(expectedAddress, snapshot.address))) {
+            throw new Error('Sign in to the selected Termul account.');
+          }
+          const read = readActions.has(metadataAction);
+          const result = await accountRequest(read ? 'account-read' : 'account-metadata',
+            { [read ? 'query' : 'operation']: metadataAction, terms: payload });
+          if (snapshot !== selection || !activeAccount()) throw new Error('The selected Circle wallet changed.');
+          return result;
+        }
         if (hostedSession) return hostedSession.request(metadataAction, payload, expectedAddress);
         const snapshot = selection;
         if (!ownsSession() || (expectedAddress && !isAddressEqual(expectedAddress, snapshot.address))) {
@@ -425,6 +711,11 @@ Calldata hash ${review.calldataHash}` :
     },
     async history() {
       const selected = selection;
+      if (persistent) {
+        if (!activeAccount()) return [];
+        const result = await accountRequest('account-read', { query: 'history' });
+        return selected === selection && activeAccount() ? result.attempts : [];
+      }
       if (!selected || !wallet || (production && !ownsSession())) return [];
       const result = await request('attempt-history', { walletId: wallet.id, walletAddress: selected.address });
       return selected === selection ? result.attempts : [];
@@ -473,7 +764,7 @@ Calldata hash ${review.calldataHash}` :
       }
       if (selected === selection) submitted?.(result.attempt);
       if (result.challengeId && selected === selection) {
-        try { await approve(result.challengeId); } catch { /* Reconcile the same submission. */ }
+        try { await approve(result.challengeId, true); } catch { /* Reconcile the same submission. */ }
       }
       if (selected !== selection) throw ambiguous();
       try { return (await this.swapStatus()) ?? result.attempt; }
@@ -482,7 +773,8 @@ Calldata hash ${review.calldataHash}` :
         throw ambiguous();
       }
     },
-    async status() {
+    async status({ manual = false } = {}) {
+      if (persistent && manual) await authenticate();
       if (!wallet || !selection) throw new Error('Sign in to check a Circle attempt.');
       if (production && !ownsSession()) return null;
       const snapshot = selection;
@@ -522,7 +814,7 @@ Calldata hash ${review.calldataHash}` :
       }
       if (result.attempt) submitted?.(null);
       if (!result.challengeId || selected !== selection) throw ambiguous();
-      try { await approve(result.challengeId); } catch { /* The journal and Arc determine the outcome. */ }
+      try { await approve(result.challengeId, true); } catch { /* The journal and Arc determine the outcome. */ }
       for (let check = 0; check < 5 && selected === selection; check++) {
         const attempt = await this.status().catch(() => null);
         if (attempt?.invoiceId === review.invoiceId && ['verified', 'reverted'].includes(attempt.status)) {

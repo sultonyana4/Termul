@@ -117,7 +117,10 @@ function renderChoices() {
       list.append(button);
     };
     if (!circle.selection()) choose('Continue with Email', () => { dialog.close(); void circle.open(); });
-    if (circle.selection() && externalSelection()) choose('Use connected browser wallet', () => { circle.signOut(); dialog.close(); });
+    if (circle.selection() && externalSelection()) choose('Use connected browser wallet', async () => {
+      try { await circle.signOut(); dialog.close(); }
+      catch (error) { status.textContent = error.message; }
+    });
   }
   document.getElementById('wallet-none').hidden = choices.length > 0;
 }
@@ -125,7 +128,8 @@ function renderChoices() {
 async function selectWallet(wallet) {
   if (busy || (!circle?.selection() && selection())) return;
   if (circle?.selection()) {
-    circle.signOut();
+    try { await circle.signOut(); }
+    catch (error) { status.textContent = error.message; return; }
     if (externalSelection()) await disconnectWallet();
   }
   if (arcNetwork.error) {
@@ -237,6 +241,12 @@ watchConnection(walletConfig, {
 });
 
 if (circle) {
+  document.addEventListener('click', event => {
+    if (!event.isTrusted || document.hidden ||
+      !event.target.closest?.('button:not([disabled]), [data-nav], summary, [role="tab"]') ||
+      event.target.closest('#sign-out, #circle-login-dialog')) return;
+    circle.touch();
+  }, true);
   const choose = document.getElementById('wallet-switch-choice');
   choose.hidden = false;
   choose.addEventListener('click', () => {
@@ -311,7 +321,7 @@ async function checkCircleAttempt(manual) {
     output.textContent = 'Checking Circle and Arc…';
   }
   try {
-    const attempt = await circle.status();
+    const attempt = await circle.status({ manual });
     if (current !== circle.selection()) return;
     if (manual || !output.hidden) {
       output.textContent = !attempt ? 'No Circle invoice attempt found.'
@@ -344,7 +354,7 @@ async function checkCircleAttempt(manual) {
 }
 
 discovery.request();
-if (circle) void circle.restore(() => !busy && !dialog.open && !selection());
+const restoreCircle = () => circle?.restore(() => !busy && !dialog.open && !selection());
 // Restore a single previously chosen EIP-6963 provider only if its primary
 // authorized account still matches. A legacy provider has no stable identifier.
 setTimeout(async () => {
@@ -352,12 +362,12 @@ setTimeout(async () => {
   let preference;
   try {
     const saved = JSON.parse(localStorage.getItem(preferenceKey));
-    if (typeof saved?.rdns !== 'string') return;
+    if (typeof saved?.rdns !== 'string') return restoreCircle();
     preference = { rdns: saved.rdns, address: getAddress(saved.address) };
-  } catch { return; }
+  } catch { return restoreCircle(); }
   const matches = () => discovery.list().filter(wallet => wallet.rdns === preference.rdns);
   const [wallet, duplicate] = matches();
-  if (!wallet || duplicate) return;
+  if (!wallet || duplicate) return restoreCircle();
   busy = true;
   try {
     const connections = await reconnect(walletConfig, { connectors: [injectedConnector(wallet, preference.address)] });
@@ -371,5 +381,6 @@ setTimeout(async () => {
   } finally {
     busy = false;
     if (dialog.open) renderChoices();
+    if (!selection()) void restoreCircle();
   }
 }, 250);

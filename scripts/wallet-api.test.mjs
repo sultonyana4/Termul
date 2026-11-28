@@ -39,13 +39,13 @@ const db = {
       rate.set(key, 1 + (rate.get(key) || 0));
       return rate.get(key) <= input.p_limit;
     }
-    if (fn === 'termul_wallet_confirm_v1') {
+    if (fn === 'termul_wallet_confirm_v2') {
       const challenge = rows('termul_wallet_challenges').find(row => row.token_hash === input.p_challenge);
       if (!challenge || challenge.consumed_at || Date.parse(challenge.expires_at) <= now
         || challenge.message_hash !== input.p_message || challenge.wallet_address !== input.p_wallet) return false;
       challenge.consumed_at = new Date(now).toISOString();
       rows('termul_wallet_sessions').push({ token_hash: input.p_session, wallet_address: input.p_wallet,
-        verified_at: new Date(now).toISOString(), expires_at: new Date(now + 12 * 60_000).toISOString() });
+        verified_at: new Date(now).toISOString(), expires_at: new Date(now + 24 * 60 * 60_000).toISOString() });
       return true;
     }
     if (fn === 'termul_wallet_reserve_v1') {
@@ -152,7 +152,10 @@ assert.equal((await verify(expires)).status, 401);
 assert.equal((await call('save_profile', { walletAddress: payer, displayName: 'Payer' }, payerToken)).status, 401);
 assert.equal((await call('logout', asPayer, payerToken)).status, 200);
 assert.equal((await call('get_profile', asPayer, payerToken)).status, 401);
-now += 6 * 60_000;
+const merchantExpiry = Date.parse(rows('termul_wallet_sessions').find(row => row.wallet_address === merchant).expires_at);
+now = merchantExpiry - 1;
+assert.equal((await call('get_profile', asMerchant, merchantToken)).status, 200);
+now++;
 assert.equal((await call('get_profile', asMerchant, merchantToken)).status, 401);
 assert.equal((await call('challenge', { walletAddress: payer, filler: 'a'.repeat(17_000) })).status, 413);
 for (let n = 0; n < 5; n++) await challenge(payer);

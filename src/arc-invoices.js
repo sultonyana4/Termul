@@ -1489,8 +1489,13 @@ async function recoverWalletNetwork() {
   }
 }
 
+const canReadWalletDashboard = () => {
+  const session = window.termulWallet?.session;
+  return session?.hasAccountAccess?.() ?? session?.isAuthenticated();
+};
+
 function refreshArcDashboard(address = activeWalletAddress) {
-  if (!address || !window.termulWallet?.session.isAuthenticated() || activeWalletSelection?.chainId !== CHAIN_ID) {
+  if (!address || !canReadWalletDashboard() || activeWalletSelection?.chainId !== CHAIN_ID) {
     dashboardSync = null;
     return readArcDashboard(address);
   }
@@ -1504,7 +1509,7 @@ function refreshArcDashboard(address = activeWalletAddress) {
 
 async function readArcDashboard(address) {
   clearTimeout(historyTimer);
-  if (!address || !window.termulWallet?.session.isAuthenticated() || activeWalletSelection?.chainId !== CHAIN_ID) {
+  if (!address || !canReadWalletDashboard() || activeWalletSelection?.chainId !== CHAIN_ID) {
     dashboardSyncRequest++;
     setWalletBalance('—', 'Verify your wallet to read its balance.');
     setInvoiceSyncStatus('Verify your wallet to sync Arc invoices.');
@@ -1515,7 +1520,7 @@ async function readArcDashboard(address) {
   const safeAddress = getAddress(address);
   activeWalletAddress = safeAddress;
   const request = ++dashboardSyncRequest;
-  const active = () => request === dashboardSyncRequest && window.termulWallet?.session.isAuthenticated();
+  const active = () => request === dashboardSyncRequest && canReadWalletDashboard();
   const localIndex = import.meta.env.TERMUL_LOCAL_CIRCLE;
   const readHistory = !localIndex || !$('#dashboard-view').classList.contains('hidden');
   const refreshButton = $('#refresh-chain-sync');

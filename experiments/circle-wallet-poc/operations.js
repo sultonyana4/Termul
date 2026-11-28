@@ -211,7 +211,7 @@ export function createOperations({ circle, arc, origin, testEmail, now = Date.no
     });
   }
 
-  return async input => {
+  return async (input, account) => {
     if (input.action === 'local-public-invoice' && metadata) return metadata.publicInvoice(input);
     if (input.action === 'otp') return requestOtp(input);
     const { userToken } = input;
@@ -274,11 +274,12 @@ export function createOperations({ circle, arc, origin, testEmail, now = Date.no
             if (!wallet || wallet.id !== input.walletId || wallet.address !== getAddress(input.walletAddress)) {
               throw new LocalError(409, 'The selected Circle wallet changed.');
             }
+            await account?.revalidate();
             return wallet;
           };
           const wallet = await readSelectedWallet();
           const authorize = () => {
-            if (!verifiedUntil(owner, wallet)) {
+            if (account ? now() - account.verifiedAt >= 5 * 60_000 : !verifiedUntil(owner, wallet)) {
               throw new LocalError(401, 'Verify a fresh local SIWE message with the selected Circle wallet.');
             }
           };

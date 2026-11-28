@@ -6,15 +6,19 @@ const mint = () => randomBytes(32).toString('hex');
 const digest = token => createHash('sha256').update(token).digest('hex');
 const fail = (status, message) => { throw Object.assign(new Error(message), { status, localMetadata: true }); };
 
-export function createLocalWeb3({ arc, origin, metadata, now = Date.now }) {
+export function createLocalWeb3({ arc, origin, metadata, now = Date.now, proofs }) {
   const challenges = new Map();
-  const sessions = new Map();
+  const memory = new Map();
+  const sessions = proofs ?? {
+    prune(time) { for (const [key, proof] of memory) if (proof.expiresAt <= time) memory.delete(key); },
+    count: () => memory.size,
+    get: key => memory.get(key), set: (key, proof) => memory.set(key, proof), delete: key => memory.delete(key),
+  };
   let recentChallenge = [];
   return async (input, authorization) => {
     const time = now();
-    for (const values of [challenges, sessions]) {
-      for (const [key, item] of values) if (item.expiresAt <= time) values.delete(key);
-    }
+    for (const [key, item] of challenges) if (item.expiresAt <= time) challenges.delete(key);
+    sessions.prune(time);
     if (input.action === 'challenge') {
       if (!isAddress(input.walletAddress ?? '', { strict: false })) fail(400, 'Select a valid Arc wallet.');
       recentChallenge = recentChallenge.filter(at => at > time - 60_000);
@@ -39,10 +43,10 @@ export function createLocalWeb3({ arc, origin, metadata, now = Date.now }) {
         fail(503, 'Arc RPC could not verify the selected wallet. Try again.');
       } finally { challenge.inFlight = false; }
       challenges.delete(key);
-      if (sessions.size >= 32) fail(429, 'Too many local wallet sessions.');
+      if (sessions.count() >= 32) fail(429, 'Too many local wallet sessions.');
       const sessionToken = mint();
       const walletAddress = challenge.address.toLowerCase();
-      const expiresAt = now() + 12 * 60_000;
+      const expiresAt = now() + 24 * 60 * 60_000;
       sessions.set(digest(sessionToken), { address: walletAddress, expiresAt, verifiedAt: now() });
       return { sessionToken, walletAddress, expiresAt: new Date(expiresAt).toISOString() };
     }

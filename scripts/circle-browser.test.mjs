@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { extname, resolve, sep } from 'node:path';
 import { chromium } from 'playwright';
 import { encodeAbiParameters, encodeEventTopics, encodeFunctionData, encodeFunctionResult, hexToString, numberToHex, parseAbi } from 'viem';
@@ -8,7 +10,8 @@ import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { createSiweMessage } from 'viem/siwe';
 
 import { createServer } from 'vite';
-import { createHostedSessionVault } from '../server/circle/session-vault.js';
+import { createAccountSessions } from '../server/circle/account-session.js';
+import { openAccountStore } from '../experiments/circle-wallet-poc/account-store.js';
 import { createLocalSessionVault } from '../experiments/circle-wallet-poc/session-vault.js';
 import { createLocalWeb3 } from '../experiments/circle-wallet-poc/local-web3.js';
 import { ARC_ANY_SWAP_TOKENS } from '../src/swap-quote.js';
@@ -376,11 +379,14 @@ async function chooseFromAccount(page) {
 async function hostedCheck(browser, dist) {
   const production = 'https://termul.xyz';
   const walletApi = 'https://example-termul.supabase.co/functions/v1/termul-wallet-v1';
-  const bearer = 'ab'.repeat(32);
-  const challengeToken = 'cd'.repeat(32);
+  const hostedAuth = { ...auth, userToken: 'e30.' + Buffer.from(JSON.stringify({
+    exp: Math.floor(Date.now() / 1000) + 3600,
+  })).toString('base64url') + '.mock', refreshToken: 'hosted-browser-fixture-refresh' };
+  const hostedAppId = '33000000-0000-4000-8000-000000000001';
+  const hostedChallenge = '33000000-0000-4000-8000-000000000002';
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, serviceWorkers: 'block' });
   const page = await context.newPage();
-  let signature, signed, verified = false, executed = false, settled = false, finalized = false;
+  let executed = false, settled = false, finalized = false;
   let paidReports = 0;
   const artifact = JSON.parse(await readFile(new URL('../contracts/out/TermulInvoices.sol/TermulInvoices.json', import.meta.url)));
   const runtime = artifact.deployedBytecode.object;
@@ -423,8 +429,6 @@ async function hostedCheck(browser, dist) {
     eth_getTransactionByHash: ([txHash]) => settled && txHash === hash ? paymentTx : null,
     eth_getTransactionReceipt: ([txHash]) => settled && txHash === hash ? receipt : null,
   };
-  const challenge = createSiweMessage({ domain: 'termul.xyz', uri: production, address: account.address, chainId: 5042,
-    version: '1', nonce: 'hostedfixture', expirationTime: new Date(Date.now() + 5 * 60_000) });
   let appliedReview, activeLogin, bridgeMined = false, lifiMined = false, paymentReviews = 0;
   const transferRequests = [];
   const lifiHash = '0x' + 'be'.repeat(32);
@@ -433,18 +437,25 @@ async function hostedCheck(browser, dist) {
     status: bridgeMined ? 'settled' : 'destination-pending',
     history: [{ hash, phase: 'burn', status: 'destination-pending' }],
     ...(bridgeMined && { received: '9945000', destinationHash: bridgeBaseHash }) });
-  const sessions = new Map();
-  const vault = createHostedSessionVault({
-    key: 'ab'.repeat(32),
-    store: {
-      get: async key => sessions.get(key),
-      remove: async key => sessions.delete(key),
-      replace: async (previous, key, sealed, expires_at) => {
-        if (previous && !sessions.delete(previous)) return false;
-        sessions.set(key, { sealed, expires_at });
-        return true;
+  const directory = await mkdtemp(join(tmpdir(), 'termul-hosted-test-'));
+  const store = openAccountStore(join(directory, 'account.sqlite'));
+  const sessions = createAccountSessions({
+    key: 'ab'.repeat(32), store, origin: production, appId: hostedAppId,
+    arc: { getChainId: () => 5042, getCode: () => undefined },
+    circle: {
+      getUserStatus: () => ({ data: { id: 'mock-hosted-user' } }),
+      listWallets: () => ({ data: { wallets: [{ ...wallet, state: 'LIVE' }] } }),
+      async signMessage({ message }) {
+        const signed = await account.signMessage({ message });
+        await page.evaluate(value => { window.mockCircleSignature = value; }, signed);
+        return { data: { challengeId: hostedChallenge } };
       },
     },
+    read: (_, action) => ({
+      get_profile: { profile: { display_name: 'Hosted Circle fixture' } },
+      get_invoices: { invoices: [] }, get_payment_attempt: { attempt: null }, history: { attempts: [] },
+    })[action],
+    metadata: () => ({ ok: true }),
   });
   await context.route('**/*', async route => {
     const req = route.request();
@@ -454,20 +465,8 @@ async function hostedCheck(browser, dist) {
     const send = value => route.fulfill({ json: value, headers: cors });
     if (req.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors });
     if (req.url() === walletApi) {
-      const input = req.postDataJSON();
-      if (input.action === 'challenge') return send({ challengeToken, message: challenge });
-      if (input.action === 'verify') {
-        assert.equal(input.signature, signature);
-        assert.equal(input.challengeToken, challengeToken);
-        assert.equal(input.message, challenge);
-        assert.equal(signed, true);
-        verified = true;
-        return send({ sessionToken: bearer, walletAddress: account.address.toLowerCase(),
-          expiresAt: new Date(Date.now() + 5 * 60_000).toISOString() });
-      }
-      if (input.action === 'public_invoice') return send({ invoice: null });
-      assert.equal(req.headers().authorization, 'Bearer ' + bearer);
-      return send({ profile: { display_name: 'Hosted Circle fixture' }, invoices: [] });
+      assert.equal(req.postDataJSON().action, 'public_invoice');
+      return send({ invoice: null });
     }
     if (url.origin !== production) {
       if (req.method() === 'POST' && url.hostname === 'rpc.mainnet.arc.io') {
@@ -481,36 +480,35 @@ async function hostedCheck(browser, dist) {
       }
       return route.abort();
     }
-    if (url.pathname === '/assets/termul-circle-sdk.js') return route.fulfill({ contentType: 'text/javascript', body: mockSdk });
+    if (url.pathname === '/assets/termul-circle-sdk.js') return route.fulfill({
+      contentType: 'text/javascript',
+      body: mockSdk.replace(JSON.stringify(auth), JSON.stringify(hostedAuth)).replaceAll("'mock-siwe'", JSON.stringify(hostedChallenge)),
+    });
     if (url.pathname === '/api/termul-circle-login') {
-      if (req.method() === 'GET') return send({ appId: 'fixture', managed: true, arcSwap: false, transferRecovery: true, cctpArcBase: true, circleLifi: true });
+      if (req.method() === 'GET') return send({ appId: hostedAppId, persistentAccounts: true, managed: true, arcSwap: false, transferRecovery: true });
       const input = req.postDataJSON();
-      if (['remember', 'restore', 'forget'].includes(input.action)) {
-        const result = await vault(input, await req.headerValue('cookie'), async token => {
-          assert.equal(token, auth.userToken);
-          return wallet;
-        });
-        if (input.action === 'remember') activeLogin = true;
-        return route.fulfill({ status: result.status ?? 200, json: result.body,
-          ...(result.cookie ? { headers: { 'Set-Cookie': result.cookie } } : {}) });
+      if (input.action.startsWith('account-')) {
+        try {
+          const result = await sessions.handle(input, await req.headerValue('cookie'), req.headers()['x-termul-csrf']);
+          if (input.action === 'account-login') activeLogin = true;
+          return route.fulfill({ status: 200, json: result.body,
+            ...(result.cookie ? { headers: { 'Set-Cookie': result.cookie } } : {}) });
+        } catch (error) {
+          return route.fulfill({ status: error.status ?? 500, json: { error: error.message, code: error.code } });
+        }
       }
       if (input.action === 'otp') return send({ otpToken: 'mock-otp', deviceToken: 'mock-device', deviceEncryptionKey: 'mock-key' });
-      assert.equal(input.userToken, auth.userToken);
-      if (input.action === 'initialization-status') return send({ wallet });
-      assert.equal(input.action, 'sign');
-      assert.equal(input.message, challenge);
-      assert.equal(input.challengeToken, challengeToken);
-      signature = await account.signMessage({ message: challenge });
-      await page.evaluate(value => { window.mockCircleSignature = value; }, signature);
-      signed = true;
-      return send({ challengeId: 'mock-siwe' });
+      assert.equal(input.userToken, hostedAuth.userToken);
+      assert.equal(input.action, 'initialization-status');
+      return send({ wallet });
     }
     if (url.pathname === '/api/termul-circle-managed') {
       const input = req.postDataJSON();
-      assert.equal(req.headers().authorization, 'Bearer ' + bearer);
-      assert.equal(input.userToken, auth.userToken);
+      assert.equal(req.headers().authorization, undefined);
+      assert.equal(input.userToken, undefined);
       assert.equal(input.walletAddress, undefined);
-      assert.equal(verified, true);
+      const transferRead = /^(lifi|bridge)-(status|history)$/.test(input.action);
+      await sessions.access(await req.headerValue('cookie'), req.headers()['x-termul-csrf'], { wallet: !transferRead });
       if (/^(lifi|bridge)-/.test(input.action)) {
         transferRequests.push(input.action);
         assert.match(input.action, /^(lifi|bridge)-(status|history)$/);
@@ -538,6 +536,7 @@ async function hostedCheck(browser, dist) {
         executed = true;
         return send({ challengeId: 'mock-tx', attempt: { status: 'challenge-pending' } });
       }
+      if (input.action === 'swap-status') return send({ attempt: null });
       assert.equal(input.action, 'status');
       if (executed) settled = await page.evaluate(() => window.mockCircleApproved === true);
       if (settled && paidReports++ < 2) return send({ attempt: { kind: 'payment', merchant: external, invoiceId: id, walletAddress: account.address,
@@ -557,7 +556,7 @@ async function hostedCheck(browser, dist) {
   try {
     await page.goto(production);
     const remembered = page.waitForResponse(response => response.url().endsWith('/api/termul-circle-login') &&
-      response.request().method() === 'POST' && response.request().postDataJSON()?.action === 'remember');
+      response.request().method() === 'POST' && response.request().postDataJSON()?.action === 'account-login');
     await login(page);
     await remembered;
     assert.ok(activeLogin);
@@ -625,8 +624,8 @@ async function hostedCheck(browser, dist) {
     assert.ok(transferRequests.every(action => /^(lifi|bridge)-(status|history)$/.test(action)));
     console.log('Hosted Circle Chromium PASS: new cross-chain actions blocked, desktop and mobile recovery preserved after refresh.');
 
-    console.log('Hosted Circle Chromium PASS: opt-in artifact, original SIWE API, native approval and authenticated managed payment with mocks.');
-  } finally { await context.close(); }
+    console.log('Hosted Circle Chromium PASS: persistent account restoration, SIWE, native approval and authenticated managed payment with mocks.');
+  } finally { await context.close(); store.close(); await rm(directory, { force: true, recursive: true }); }
 }
 
 async function checkStablecoinSwap(direction, viewport, { reload = false } = {}) {
