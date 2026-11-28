@@ -18,6 +18,7 @@ import { ARC_ANY_SWAP_TOKENS } from '../src/swap-quote.js';
 
 const port = Number(process.env.TERMUL_CIRCLE_BROWSER_PORT ?? 5173);
 const origin = `http://localhost:${port}`;
+const globalUiOnly = process.env.TERMUL_CIRCLE_BROWSER_GLOBAL_UI_ONLY === '1';
 const account = privateKeyToAccount(generatePrivateKey());
 const externalAccount = privateKeyToAccount(generatePrivateKey());
 const external = externalAccount.address;
@@ -33,7 +34,18 @@ const catalogSource = { ...ARC_ANY_SWAP_TOKENS.cirBTC, name: 'Circle Wrapped Bit
 const lookupToken = { address: '0x' + '82'.repeat(20), name: 'Address lookup token', symbol: 'LOOKUP', decimals: 18,
   chainId: 5042, logoURI: tokenArtwork };
 process.env.TERMUL_LOCAL_CIRCLE = 'enabled';
+const mockSidecarGuard = {
+  name: 'prevent-unmocked-workspace-sidecar-requests',
+  configureServer(server) {
+    server.middlewares.use((request, response, next) => {
+      if (!request.url?.startsWith(sidecar + '/')) return next();
+      response.writeHead(503);
+      response.end('The workspace test sidecar is mocked.');
+    });
+  },
+};
 const vite = await createServer({ mode: 'circle-local', server: { port, strictPort: true },
+  plugins: globalUiOnly ? [mockSidecarGuard] : [],
   define: { 'import.meta.env.TERMUL_LOCAL_ORIGIN': JSON.stringify(origin) } });
 let browser;
 const operations = [];
@@ -1299,13 +1311,227 @@ async function checkInvoiceSubmission(walletType) {
   }
 }
 
+async function assertPageFits(page) {
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+}
+
+async function assertDialogFits(dialog) {
+  assert.equal(await dialog.evaluate(element => {
+    const { top, right, bottom, left } = element.getBoundingClientRect();
+    return top >= -1 && right <= innerWidth + 1 && bottom <= innerHeight + 1 && left >= -1
+      && element.scrollWidth <= element.clientWidth;
+  }), true);
+}
+
+async function checkWorkspaceShell(width) {
+  const mobile = width <= 650;
+  const context = await browser.newContext({ viewport: { width, height: 650 }, reducedMotion: 'reduce', serviceWorkers: 'block' });
+  try {
+    const { page, counts } = await prepare(context, { managed: false });
+    page.setDefaultTimeout(10_000);
+    await page.goto(origin);
+    const nav = page.locator(mobile ? '.mobile-bottom' : '.side-nav');
+    const home = nav.locator('[data-nav="dashboard"]');
+    const create = nav.locator('[data-nav="create"]');
+    const swap = nav.locator('[data-nav="swap"]');
+    assert.equal(await page.locator(mobile ? '.side-nav' : '.mobile-bottom').isVisible(), false);
+    assert.equal(await home.getAttribute('aria-current'), 'page');
+    assert.equal(await home.evaluate(node => getComputedStyle(node).transitionDuration), '0s');
+    assert.ok(await home.evaluate(node => node.getBoundingClientRect().height >= 44));
+    assert.match(await page.locator('.topbar-network').textContent(), /Arc Mainnet/);
+    assert.equal(await page.locator('#dashboard-view').isVisible(), false);
+    await assertPageFits(page);
+    if (mobile) {
+      await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
+      const clear = await page.locator('.public-feature').last().evaluate(element =>
+        element.getBoundingClientRect().bottom < document.querySelector('.mobile-bottom').getBoundingClientRect().top);
+      assert.equal(clear, true);
+    }
+    await create.focus();
+    await page.keyboard.press('Tab');
+    assert.deepEqual(await swap.evaluate(node => [node === document.activeElement, getComputedStyle(node).outlineWidth]), [true, '2px']);
+    await page.keyboard.press(mobile ? 'Space' : 'Enter');
+    await page.locator('#swap-form').waitFor();
+    assert.equal(await swap.getAttribute('aria-current'), 'page');
+    assert.equal(await home.getAttribute('aria-current'), null);
+    assert.equal(await page.locator('[data-swap="submit"]').textContent(), 'Connect wallet');
+    await assertPageFits(page);
+    await page.locator('#stablecoin-tab').focus();
+    await page.keyboard.press('ArrowRight');
+    assert.equal(await page.locator('#any-token-tab').getAttribute('aria-selected'), 'true');
+    await assertPageFits(page);
+    await create.click();
+    await page.locator('#workspace-access').waitFor();
+    assert.equal(await create.getAttribute('aria-current'), 'page');
+    assert.equal(await page.locator('#invoice-form').isVisible(), false);
+    assert.equal(await counts().paymentSubmissions, 0);
+    assert.equal(await counts().swapSubmissions, 0);
+  } finally {
+    await context.close();
+  }
+}
+
+async function checkWorkspaceWallet({ width, height, type, screenshot }) {
+  const context = await browser.newContext({ viewport: { width, height }, serviceWorkers: 'block',
+    permissions: ['clipboard-read', 'clipboard-write'] });
+  try {
+    const { page, counts } = await prepare(context, { managed: false, invoiceFixture: true });
+    page.setDefaultTimeout(10_000);
+    await page.goto(origin);
+    const connect = page.locator('#connect-wallet');
+    const picker = page.locator('#wallet-dialog');
+    await connect.click();
+    await picker.getByRole('button', { name: /Mock Browser Wallet/ }).waitFor();
+    await assertDialogFits(picker);
+    await page.keyboard.press('Escape');
+    await picker.waitFor({ state: 'hidden' });
+    assert.equal(await connect.evaluate(element => element === document.activeElement), true);
+
+    await openInvoiceEditor(page, type);
+    const columns = await page.locator('.invoice-layout').evaluate(element => getComputedStyle(element).gridTemplateColumns.split(' ').length);
+    assert.equal(columns, width > 980 ? 2 : 1);
+    assert.equal(await page.locator('#preview-invoice').isVisible(), true);
+    await assertPageFits(page);
+
+    const menu = page.locator('.topbar [data-wallet-menu]');
+    await menu.click();
+    const accountDialog = page.locator('#account-dialog');
+    const address = type === 'circle' ? wallet.address : external;
+    assert.equal((await page.locator('#account-address').textContent()).toLowerCase(), address.toLowerCase());
+    assert.equal((await menu.getAttribute('title')).toLowerCase(), address.toLowerCase());
+    assert.match(await menu.textContent(), /…/);
+    await assertDialogFits(accountDialog);
+    assert.equal(await accountDialog.getByRole('button', { name: 'Close', exact: true }).evaluate(element => element === document.activeElement), true);
+    await page.keyboard.press('Tab');
+    const copyAddress = accountDialog.getByRole('button', { name: 'Copy address' });
+    assert.equal(await copyAddress.evaluate(element => element === document.activeElement), true);
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(address => navigator.clipboard.readText().then(value => value.toLowerCase() === address), address.toLowerCase());
+    await page.keyboard.press('Escape');
+    await accountDialog.waitFor({ state: 'hidden' });
+    assert.equal(await menu.evaluate(element => element === document.activeElement), true);
+
+    await page.locator('nav [data-nav="dashboard"]:visible').first().click();
+    await page.locator('#dashboard-view').waitFor();
+    await assertPageFits(page);
+    if (screenshot && process.env.TERMUL_UI_SCREENSHOTS) {
+      if (type === 'circle') await page.locator('#invoice-table').waitFor();
+      await page.screenshot({ path: join(process.env.TERMUL_UI_SCREENSHOTS, screenshot), animations: 'disabled' });
+    }
+
+    if (type === 'circle') {
+      await page.getByRole('region', { name: 'Invoice list' }).locator('.status.paid').waitFor();
+      assert.equal(await page.getByRole('region', { name: 'Invoice list' }).getAttribute('tabindex'), '0');
+      assert.equal(await page.locator('.metric-card').first().evaluate(element => getComputedStyle(element).backgroundImage), 'none');
+      await page.setViewportSize({ width: 320, height: 650 });
+      await assertPageFits(page);
+      const invoiceList = page.getByRole('region', { name: 'Invoice list' });
+      await invoiceList.focus();
+      assert.ok(await invoiceList.evaluate(element => element.scrollWidth > element.clientWidth));
+      await page.keyboard.press('ArrowRight');
+      await page.waitForFunction(() => document.querySelector('#invoice-list').scrollLeft > 0);
+      await invoiceList.getByRole('button', { name: /Open/ }).click();
+      await page.locator('#payment').waitFor();
+      await assertPageFits(page);
+      await page.locator('#payment .brand').click();
+      await page.locator('#dashboard-view').waitFor();
+      const messages = await page.evaluate(() => {
+        const title = document.querySelector('#invoice-empty strong');
+        window.arusPayApi.replaceInvoices([], 'loading');
+        const loading = title.textContent;
+        window.arusPayApi.setInvoiceSyncState('error');
+        const error = title.textContent;
+        window.arusPayApi.setInvoiceSyncState('success');
+        return [loading, error, title.textContent];
+      });
+      assert.deepEqual(messages, ['Syncing Arc Mainnet', 'Invoice sync unavailable', 'No invoices yet']);
+      assert.equal(await counts().initializationRequests, 0);
+    }
+  } finally {
+    await context.close();
+  }
+}
+
+async function checkWorkspaceFeedback() {
+  const context = await browser.newContext({ viewport: { width: 320, height: 430 }, serviceWorkers: 'block' });
+  try {
+    const { page, counts } = await prepare(context, { managed: false });
+    page.setDefaultTimeout(10_000);
+    await page.goto(origin);
+    await page.locator('#connect-wallet').click();
+    await page.getByRole('button', { name: 'Continue with Email' }).click();
+    const onboarding = page.locator('#circle-login-dialog');
+    const email = page.locator('#circle-email');
+    await assertDialogFits(onboarding);
+    assert.equal(await onboarding.evaluate(element => getComputedStyle(element).backgroundColor), 'rgb(16, 21, 32)');
+    assert.equal(await email.evaluate(element => getComputedStyle(element).backgroundColor), 'rgb(8, 11, 19)');
+    await onboarding.getByRole('button', { name: 'Close', exact: true }).click();
+    await onboarding.waitFor({ state: 'hidden' });
+
+    const trigger = page.locator('#connect-wallet');
+    await trigger.focus();
+    await page.evaluate(async network => {
+      const { transactionDialogFor } = await import('/src/transaction-dialog.js');
+      window.receiptFixture = transactionDialogFor(document.querySelector('#transaction-dialog'));
+      window.openReceiptFixture = () => window.receiptFixture.begin({
+        network, type: 'Invoice', amount: '0.10 USDC', detail: 'a'.repeat(180), scope: 'presentation-test',
+      });
+      window.openReceiptFixture();
+    }, { name: 'Arc Mainnet', explorerUrl: 'https://arcscan.app', explorerName: 'Arc Explorer' });
+    const receipt = page.locator('#transaction-dialog');
+    const title = receipt.getByRole('heading');
+    const done = receipt.locator('[data-transaction-done]');
+    for (const [phase, heading, reset] of [
+      ['approval', 'Wallet confirmation required'], ['submitted', 'Transaction submitted'],
+      ['pending', 'Still waiting for confirmation'], ['rejected', 'Wallet request declined'],
+      ['failed', 'Transaction failed', true], ['confirmed', 'Transaction confirmed', true],
+    ]) {
+      await page.evaluate(({ phase, reset, hash }) => {
+        if (reset) window.openReceiptFixture();
+        window.receiptFixture.update('presentation-test', phase, { verifiedHash: hash, referenceHash: hash });
+      }, { phase, reset, hash });
+      assert.equal(await title.textContent(), heading);
+      assert.equal(await receipt.locator('[data-transaction-copy]').isVisible(), phase === 'confirmed');
+      await assertDialogFits(receipt);
+      assert.equal(await done.evaluate(element => element.getBoundingClientRect().bottom <= innerHeight), true);
+    }
+    await page.keyboard.press('Escape');
+    await receipt.waitFor({ state: 'hidden' });
+    await page.waitForFunction(() => document.activeElement.id === 'connect-wallet');
+
+    const swapReview = page.locator('#swap-review-dialog');
+    await swapReview.evaluate(element => element.showModal());
+    await assertDialogFits(swapReview);
+    await swapReview.getByRole('button', { name: 'Cancel' }).click();
+    await swapReview.waitFor({ state: 'hidden' });
+    assert.equal(await counts().paymentSubmissions, 0);
+    assert.equal(await counts().swapSubmissions, 0);
+  } finally {
+    await context.close();
+  }
+}
+
 try {
   await vite.listen();
   browser = await chromium.launch({ executablePath: process.env.TERMUL_CHROMIUM, headless: true,
     args: ['--disable-background-networking'] });
   const onboardingOnly = process.env.TERMUL_CIRCLE_BROWSER_ONBOARDING_ONLY === '1';
   const invoiceOnly = process.env.TERMUL_CIRCLE_BROWSER_INVOICE_ONLY === '1';
-  if (invoiceOnly) {
+  if (globalUiOnly) {
+    const checks = [
+      ...[320, 375, 390, 768, 1024, 1440].map(width => [width + 'px workspace shell', () => checkWorkspaceShell(width)]),
+      ['desktop Circle account, invoice and workspace states', () => checkWorkspaceWallet({ width: 1440, height: 960, type: 'circle', screenshot: 'desktop.png' })],
+      ['mobile External Web3 account and invoice layout', () => checkWorkspaceWallet({ width: 390, height: 844, type: 'external', screenshot: 'mobile.png' })],
+      ['mobile onboarding and transaction feedback', checkWorkspaceFeedback],
+    ];
+    let failures = 0;
+    for (const [name, check] of checks) {
+      try { await check(); console.log('PASS ' + name); }
+      catch (error) { console.error('FAIL ' + name, error); failures++; }
+    }
+    console.log('Global UI Chromium: ' + (checks.length - failures) + ' passed, ' + failures + ' failed.');
+    if (failures) process.exitCode = 1;
+  } else if (invoiceOnly) {
     const checks = [
       ['desktop split and draft form', () => checkInvoiceLayout({ width: 1440, height: 1000 })],
       ['mobile stack and draft form', () => checkInvoiceLayout({ width: 375, height: 812 })],
@@ -1344,7 +1570,7 @@ try {
     await checkStablecoinSwap('EURC', { width: 375, height: 812 }, { reload: true });
     console.log('Circle stablecoin Chromium PASS: both directions, desktop and mobile, review cancellation, delayed confirmation and refresh recovery.');
   }
-  if (!invoiceOnly && !onboardingOnly && process.env.TERMUL_CIRCLE_BROWSER_ANY_TOKEN_ONLY !== '1') {
+  if (!globalUiOnly && !invoiceOnly && !onboardingOnly && process.env.TERMUL_CIRCLE_BROWSER_ANY_TOKEN_ONLY !== '1') {
     await checkCircleAllowanceReset();
     console.log('Continuous Circle swap Chromium PASS: reset, verified allowance, refresh recovery, renewed fee review and final settlement.');
   }

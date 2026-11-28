@@ -1,12 +1,4 @@
-#wallet-dialog {
-  width: min(420px, calc(100% - 32px));
-  border: 1px solid var(--line);
-  border-radius: 18px;
-  padding: 24px;
-  color: var(--text);
-  background: var(--panel);
-}
-#wallet-dialog::backdrop { background: rgb(8 11 19 / 76%); }
+#wallet-dialog { --dialog-width: 420px; }
 .wallet-dialog-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
 .wallet-dialog-heading h2 { margin: 0; font-size: 20px; }
 #wallet-choices { display: grid; gap: 8px; }
@@ -15,9 +7,10 @@
   align-items: center;
   gap: 12px;
   text-align: left;
+  min-height: var(--target);
   padding: 10px 13px;
-  border-radius: 10px;
-  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--control-line);
   background: var(--panel2);
   color: var(--text);
   overflow-wrap: anywhere;
@@ -110,20 +103,7 @@
   #circle-login-dialog .btn[data-loading-label]::before { animation: none; }
 }
 
-#circle-review-dialog, #circle-arc-token-picker {
-  color-scheme: dark;
-  color: var(--text);
-  background: var(--panel);
-  border: 1px solid #334056;
-  border-radius: 20px;
-  box-shadow: var(--shadow);
-  font: inherit;
-  width: min(540px, calc(100% - 24px));
-  max-height: calc(100dvh - 28px);
-  padding: clamp(14px, 4vw, 24px);
-  overflow: auto;
-}
-#circle-review-dialog::backdrop, #circle-arc-token-picker::backdrop { background: rgb(8 11 19 / 78%); }
+#circle-review-dialog, #circle-arc-token-picker { --dialog-width: 540px; }
 #circle-review-title, #circle-arc-token-title { color: var(--text); margin: 0; font: 700 1.25rem var(--display); }
 .circle-token-picker-header { position: sticky; top: -1px; z-index: 1; background: var(--panel); padding: 8px 0; }
 .circle-token-picker-header .account-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }

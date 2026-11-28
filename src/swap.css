@@ -11,7 +11,6 @@
 [data-swap$="-fixed"][hidden], .circle-token-choice[hidden] { display: none; }
 .circle-token-choice { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; max-width: 52%; overflow: hidden; }
 .circle-token-choice .token-icon { flex: none; }
-#circle-arc-token-picker { width: min(540px, calc(100% - 24px)); max-height: calc(100dvh - 28px); overflow: auto; }
 .circle-token-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
 .circle-token-row { width: 100%; display: grid; grid-template-columns: 32px minmax(0, 1fr) minmax(38px, auto); gap: 8px; align-items: center; min-height: 52px; text-align: start; }
 .circle-token-row small { display: block; color: var(--muted); overflow-wrap: anywhere; }
@@ -44,15 +43,7 @@
 .swap-review-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .swap-review-pair { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; align-items: center; padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel2); }
 .swap-review-pair dd { display: flex; align-items: center; justify-content: end; margin: 0; gap: 8px; overflow-wrap: anywhere; text-align: right; min-width: 0; }
-#swap-review-dialog {
-  width: min(460px, calc(100% - 24px));
-  max-height: calc(100dvh - 28px);
-  border: 1px solid var(--line);
-  border-radius: 20px;
-  color: var(--text);
-  background: var(--panel);
-}
-#swap-review-dialog::backdrop { background: rgb(8 11 19 / 78%); }
+#swap-review-dialog { --dialog-width: 460px; }
 #swap-review-dialog .transaction-actions { justify-content: end; }
 @media (max-width: 840px) {
   .swap-heading, .swap-layout { max-width: 560px; }
