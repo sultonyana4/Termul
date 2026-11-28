@@ -22,6 +22,7 @@ const dialog = document.getElementById('wallet-dialog');
 const list = document.getElementById('wallet-choices');
 const status = document.getElementById('wallet-connect-status');
 let busy = false;
+let web3Only = false;
 let restoredWallet;
 let revision = 0;
 
@@ -63,6 +64,7 @@ let circleStatusCheck;
 const circle = (import.meta.env.TERMUL_LOCAL_CIRCLE || import.meta.env.TERMUL_CIRCLE_RELEASE_UI) ? createCircleWallet({
   production: import.meta.env.TERMUL_CIRCLE_RELEASE_UI,
   walletApiUrl: endpointFor(import.meta.env.VITE_TERMUL_WALLET_API_URL),
+  openWeb3: () => window.termulWallet.connect({ choosing: true, externalOnly: true }),
   changed() {
     session.invalidate();
     window.termulConnectionChanged?.(selection());
@@ -116,7 +118,7 @@ function renderChoices() {
       button.addEventListener('click', run);
       list.append(button);
     };
-    if (!circle.selection()) choose('Continue with Email', () => { dialog.close(); void circle.open(); });
+    if (!web3Only && !circle.selection()) choose('Continue with Email', () => { dialog.close(); void circle.open(); });
     if (circle.selection() && externalSelection()) choose('Use connected browser wallet', async () => {
       try { await circle.signOut(); dialog.close(); }
       catch (error) { status.textContent = error.message; }
@@ -169,8 +171,9 @@ const discovery = discoverInjectedWallets(window, () => {
 });
 
 window.termulWallet = {
-  connect({ choosing = false } = {}) {
+  connect({ choosing = false, externalOnly = false } = {}) {
     if (dialog.open || (selection() && !choosing)) return;
+    web3Only = externalOnly;
     status.textContent = '';
     dialog.showModal();
     discovery.request();
@@ -354,7 +357,7 @@ async function checkCircleAttempt(manual) {
 }
 
 discovery.request();
-const restoreCircle = () => circle?.restore(() => !busy && !dialog.open && !selection());
+const restoreCircle = () => circle?.restore(() => !busy && !dialog.open && !circle.onboardingOpen() && !selection());
 // Restore a single previously chosen EIP-6963 provider only if its primary
 // authorized account still matches. A legacy provider has no stable identifier.
 setTimeout(async () => {

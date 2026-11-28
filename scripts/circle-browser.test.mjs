@@ -43,23 +43,32 @@ export class W3SSdk {
  updateConfigs(config, callback) { this.callback = callback; }
  setAuthentication(auth) { this.auth = auth; }
  setThemeColor(theme) { window.mockCircleTheme = theme; }
- setOnResendOtpEmail() {}
+ setLocalizations(strings) { window.mockCircleStrings = strings; }
+ setOnResendOtpEmail(callback) { this.resend = callback; }
  getDeviceId() { return Promise.resolve('11111111-2222-4333-8333-444444444444'); }
  confirmation(title, done, decline) {
    const frame = document.createElement('iframe');
+   const otp = title === 'Mock Circle OTP';
    frame.id = 'sdkIframe';
    frame.title = title;
    frame.srcdoc = '<button id="approve">Approve</button><button id="decline">Decline</button><button id="dismiss">Dismiss</button>';
-   Object.assign(frame.style, { position:'fixed', inset:'10px', zIndex:'9999999', background:'white' });
+   if (otp) frame.srcdoc += '<button id="native-resend">Resend code</button>';
+   Object.assign(frame.style, { position:'fixed', inset:'10px', zIndex:'9999999', background:window.mockCircleTheme?.bg });
    frame.onload = () => {
      const finish = outcome => { outcome(); frame.remove(); };
      frame.contentDocument.querySelector('#approve').onclick = () => finish(done);
      frame.contentDocument.querySelector('#decline').onclick = () => finish(decline);
      frame.contentDocument.querySelector('#dismiss').onclick = () => frame.remove();
+     if (otp) frame.contentDocument.querySelector('#native-resend').onclick = () => { this.resend(); };
    };
    document.body.append(frame);
  }
- verifyOtp() { this.confirmation('Mock Circle OTP', () => this.callback(null, ${JSON.stringify(auth)}), () => this.callback({ code:155701 })); }
+ verifyOtp() {
+   this.confirmation('Mock Circle OTP', () => {
+     const code = window.mockOtpCode;
+     this.callback(code ? { code } : null, code ? undefined : ${JSON.stringify(auth)});
+   }, () => this.callback({ code:155701 }));
+ }
  execute(id, callback) {
    this.confirmation(id === 'mock-siwe' ? 'Mock Circle ownership' : 'Mock Circle transaction',
     () => { if (id !== 'mock-siwe') window.mockCircleApproved = true;
@@ -69,7 +78,7 @@ export class W3SSdk {
 }
 `;
 
-async function prepare(context, { managed = true, externalPayment = false, delayedSwap = false, allowanceReset = false, arcAnyToken = false, newCircleUser = false } = {}) {
+async function prepare(context, { managed = true, externalPayment = false, delayedSwap = false, allowanceReset = false, arcAnyToken = false, newCircleUser = false, otpFixture } = {}) {
   let otpRequests = 0, current, review, signature, catalogReads = 0, tokenLookups = 0;
   let swapAttempt, swapReady = !delayedSwap, swapSubmissions = 0, requoted = false;
   let initializationRequests = 0, walletAvailable = !newCircleUser;
@@ -222,6 +231,8 @@ async function prepare(context, { managed = true, externalPayment = false, delay
     if (input.action === 'local-public-invoice') return reply({ invoice: null });
     if (input.action === 'otp') {
       otpRequests++;
+      const response = await otpFixture?.(input, otpRequests);
+      if (response) return route.fulfill(response);
       return reply({ otpToken: 'mock-otp', deviceToken: 'mock-device', deviceEncryptionKey: 'mock-device-key' });
     }
     assert.equal(input.userToken, auth.userToken);
@@ -342,15 +353,17 @@ async function login(page) {
   await approveOtp(page);
   await waitSelection(page, 'circle');
 }
-async function checkCircleOnboarding() {
-  const context = await browser.newContext({ serviceWorkers: 'block' });
+async function checkCircleOnboarding(viewport = { width: 1280, height: 800 }) {
+  const context = await browser.newContext({ viewport, serviceWorkers: 'block' });
   try {
     const { page, counts } = await prepare(context, { managed: false, newCircleUser: true });
     const email = 'new-fixture@example.invalid';
     await page.goto(origin);
+    await page.clock.install();
     await approveOtp(page, email);
-    const initialize = page.getByRole('button', { name: 'Approve wallet creation' });
+    const initialize = page.getByRole('button', { name: 'Set up wallet' });
     await initialize.waitFor();
+    await checkOnboardingLayout(page);
     assert.equal(counts().initializationRequests, 0);
     await initialize.click();
     await page.frameLocator('#sdkIframe').getByRole('button', { name: 'Dismiss' }).click();
@@ -360,18 +373,120 @@ async function checkCircleOnboarding() {
     await resume.click();
     await page.frameLocator('#sdkIframe').getByRole('button', { name: 'Approve' }).click();
     await waitSelection(page, 'circle');
+    await page.getByRole('heading', { name: 'You’re all set' }).waitFor();
+    await checkOnboardingLayout(page);
+    if (process.env.TERMUL_ONBOARDING_SCREENSHOTS) {
+      await page.locator('#circle-login-dialog').screenshot({ path: join(process.env.TERMUL_ONBOARDING_SCREENSHOTS, 'ready-' + viewport.width + '.png') });
+    }
     const address = () => page.evaluate(() => window.termulWallet.getSelection()?.address);
+    await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
+    await page.getByRole('button', { name: 'Copy wallet address' }).click();
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), await address());
+    await page.getByRole('button', { name: 'Open dashboard' }).click();
+    await page.locator('#circle-login-dialog').waitFor({ state: 'hidden' });
     assert.equal((await address()).toLowerCase(), account.address.toLowerCase());
     await page.evaluate(() => window.termulWallet.disconnect());
     await waitSelection(page, null);
+    await page.clock.fastForward(30_100);
     await approveOtp(page, email);
     await waitSelection(page, 'circle');
     assert.equal((await address()).toLowerCase(), account.address.toLowerCase());
     assert.equal(counts().initializationRequests, 2);
+    await page.locator('#circle-login-dialog').waitFor({ state: 'hidden' });
   } finally {
     await context.close();
   }
 }
+
+async function checkOnboardingLayout(page) {
+  const metrics = await page.locator('#circle-login-dialog').evaluate(dialog => {
+    const rect = dialog.getBoundingClientRect();
+    const primary = [...dialog.querySelectorAll('.btn-primary')].filter(button => button.getClientRects().length);
+    return { fits: rect.left >= 0 && rect.top >= 0 && rect.right <= innerWidth && rect.bottom <= innerHeight,
+      overflow: dialog.scrollWidth > dialog.clientWidth, surface: getComputedStyle(dialog).backgroundColor,
+      scheme: getComputedStyle(dialog).colorScheme, primary: primary.length };
+  });
+  assert.deepEqual(metrics, { fits: true, overflow: false, surface: 'rgb(16, 21, 32)', scheme: 'dark', primary: 1 });
+}
+
+async function checkOtpPresentation(viewport) {
+  const context = await browser.newContext({ viewport, reducedMotion: 'reduce', serviceWorkers: 'block' });
+  let send;
+  const release = new Promise(resolve => { send = resolve; });
+  try {
+    const { page, counts } = await prepare(context, { managed: false, otpFixture: async (_, number) => {
+      if (number === 1) await release;
+      if (number === 2) return { status: 429, json: { error: 'fixture limit' }, headers: { 'Retry-After': '12' } };
+    } });
+    await page.goto(origin);
+    await page.clock.install();
+    await page.locator('#connect-wallet').click();
+    await page.getByRole('button', { name: 'Continue with Email' }).click();
+    const dialog = page.locator('#circle-login-dialog');
+    await page.getByRole('heading', { name: 'Welcome to Termul' }).waitFor();
+    await checkOnboardingLayout(page);
+    if (process.env.TERMUL_ONBOARDING_SCREENSHOTS) {
+      await dialog.screenshot({ path: join(process.env.TERMUL_ONBOARDING_SCREENSHOTS, 'email-' + viewport.width + '.png') });
+    }
+    const email = page.getByLabel('Email address');
+    await email.press('Enter');
+    assert.equal(await email.getAttribute('aria-invalid'), 'true');
+    assert.equal(counts().otpRequests, 0);
+    await email.fill('invalid-address');
+    await email.press('Enter');
+    await page.getByText('Enter a valid email address.').waitFor();
+    await email.fill('long-local-part-for-layout-checks@browser-fixture.example.invalid');
+    await email.press('Tab');
+    assert.equal(await dialog.evaluate(el => el.querySelector('button[type=submit]') === document.activeElement), true);
+    await page.keyboard.press('Enter');
+    await page.getByRole('button', { name: 'Sending code…' }).waitFor();
+    await page.evaluate(() => {
+      const form = document.querySelector('#circle-email-form');
+      form.dispatchEvent(new Event('submit', { cancelable: true }));
+      form.dispatchEvent(new Event('submit', { cancelable: true }));
+    });
+    send();
+    await page.getByRole('heading', { name: 'Check your inbox' }).waitFor();
+    await checkOnboardingLayout(page);
+    assert.equal(counts().otpRequests, 1);
+    assert.match(await page.locator('#circle-otp-email').textContent(), /browser-fixture/);
+    assert.equal(await page.locator('#circle-otp-resend').isDisabled(), true);
+    await page.locator('#circle-otp-continue').click();
+    let frame = page.frameLocator('#sdkIframe');
+    await frame.getByRole('button', { name: 'Resend code' }).click();
+    assert.equal(counts().otpRequests, 1);
+    await page.evaluate(() => { window.mockOtpCode = 155134; });
+    await frame.getByRole('button', { name: 'Approve' }).click();
+    await page.getByText('That code didn’t match.', { exact: false }).waitFor();
+    await page.locator('#circle-otp-continue').click();
+    frame = page.frameLocator('#sdkIframe');
+    await page.evaluate(() => { window.mockOtpCode = 155130; });
+    await frame.getByRole('button', { name: 'Approve' }).click();
+    await page.getByText('This code is no longer valid.', { exact: false }).waitFor();
+    await page.clock.fastForward(30_100);
+    await page.getByRole('button', { name: 'Resend code' }).click();
+    await page.getByText('Too many code requests. Wait and try again.').waitFor();
+    assert.equal(await page.locator('#circle-otp-resend').isDisabled(), true);
+    await page.clock.fastForward(12_100);
+    await page.getByRole('button', { name: 'Resend code' }).click();
+    await page.getByText('A new code is on its way.', { exact: false }).waitFor();
+    assert.equal(counts().otpRequests, 3);
+    const { theme, copy } = await page.evaluate(() => ({ theme: window.mockCircleTheme, copy: window.mockCircleStrings }));
+    assert.equal(theme.bg, '#101520');
+    assert.equal(theme.inputBg, '#080b13');
+    assert.equal(theme.mainBtnBg, '#65e4d0');
+    assert.equal(copy.emailOtp.title, 'Verify your email');
+    await page.getByRole('button', { name: 'Change email address' }).click();
+    await page.getByRole('button', { name: 'Connect Web3 wallet' }).click();
+    await page.getByRole('button', { name: /Mock Browser Wallet/ }).click();
+    await waitSelection(page, 'external');
+    assert.equal(counts().initializationRequests, 0);
+  } finally {
+    send();
+    await context.close();
+  }
+}
+
 async function chooseFromAccount(page) {
   await page.locator('button[data-wallet-menu]:visible').first().click();
   await page.locator('#wallet-switch-choice').click();
@@ -950,8 +1065,16 @@ try {
     args: ['--disable-background-networking'] });
   const onboardingOnly = process.env.TERMUL_CIRCLE_BROWSER_ONBOARDING_ONLY === '1';
   if (onboardingOnly) {
-    await checkCircleOnboarding();
-    console.log('Circle onboarding Chromium PASS: explicit initialization, dismissed setup recovery and returning wallet reuse.');
+    for (const [name, check] of [
+      ['desktop email, OTP and Web3', () => checkOtpPresentation({ width: 1280, height: 800 })],
+      ['mobile email, OTP and Web3', () => checkOtpPresentation({ width: 320, height: 568 })],
+      ['desktop setup, dismissal recovery, wallet ready and returning login', checkCircleOnboarding],
+      ['mobile setup, dismissal recovery, wallet ready and returning login', () => checkCircleOnboarding({ width: 320, height: 568 })],
+    ]) {
+      try { await check(); console.log('PASS ' + name); }
+      catch (error) { console.error('FAIL ' + name); throw error; }
+    }
+    console.log('Circle onboarding Chromium: 4 passed, 0 failed.');
   } else if (process.env.TERMUL_CIRCLE_BROWSER_ANY_TOKEN_ONLY === '1') {
     await checkCircleAnyToken();
     console.log('Circle Arc Any Token Chromium PASS: dark picker and review, unavailable and rate-limited routes, cancellation, settlement and recovery.');

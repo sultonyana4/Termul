@@ -41,7 +41,12 @@ function testSdk(auth) {
       const { signature } = await response.json();
       callback(undefined, { status: 'COMPLETE', data: { signature } });
     }
-    verifyOtp() { this.callback(undefined, ${JSON.stringify(auth)}); }
+    verifyOtp() {
+      const fixture = ${JSON.stringify(auth)};
+      const payload = btoa(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600, jti: crypto.randomUUID() }))
+        .replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
+      this.callback(undefined, { ...fixture, userToken: 'e30.' + payload + '.mock' });
+    }
   }`;
 }
 
@@ -188,6 +193,29 @@ if (process.argv[2] === '--sidecar') {
       assert.equal(recovered.status, 'verified');
       assert.equal(recovered.transactionHash, before.transactionHash);
       assert.equal(count('pilot-execute'), 0);
+      await page.locator('#circle-login-dialog').waitFor({ state: 'hidden' });
+
+      const needsWallet = route => route.request().postDataJSON().action === 'account-credentials'
+        ? route.fulfill({ status: 401, json: { error: 'Wallet verification required', code: 'WALLET_REAUTH' } }) : route.fallback();
+      await page.route('**/__termul_circle/session', needsWallet);
+      assert.equal(await page.evaluate(() => window.termulWallet.session.authenticate().catch(error => error.code)), 'WALLET_REAUTH');
+      await page.getByRole('heading', { name: 'Verify your wallet' }).waitFor();
+      await page.getByRole('button', { name: 'Maybe later' }).click();
+      await ready(page);
+      assert.equal(count('account-logout'), 0);
+      assert.equal(await page.evaluate(() => window.termulWallet.session.walletReauthenticationRequired()), true);
+      assert.equal(await page.evaluate(() => window.termulWallet.session.authenticate().catch(error => error.code)), 'WALLET_REAUTH');
+      await page.getByRole('button', { name: 'Verify wallet', exact: true }).filter({ visible: true }).click();
+      await page.getByLabel('Email address').fill('fixture@example.invalid');
+      await page.getByRole('button', { name: 'Continue with email', exact: true }).click();
+      await page.locator('#circle-otp-continue').click();
+      await page.locator('#circle-login-dialog').waitFor({ state: 'hidden' });
+      await page.waitForFunction(() => !window.termulWallet.session.walletReauthenticationRequired());
+      await ready(page);
+      assert.equal(count('initialize'), 0);
+      assert.equal(count('account-logout'), 0);
+      assert.equal(count('account-login'), 2);
+      await page.unroute('**/__termul_circle/session', needsWallet);
 
       await page.locator('button[data-wallet-menu]:visible').first().click();
       await page.locator('#circle-history summary').click();

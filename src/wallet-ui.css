@@ -28,10 +28,87 @@
 #wallet-connect-status, #wallet-none { color: var(--muted); margin: 12px 0 0; }
 #wallet-connect-status:empty { display: none; }
 
-#circle-email-form { display: grid; gap: 10px; margin-bottom: 12px; }
-#circle-email-form input { width: 100%; min-width: 0; }
 #circle-review-details { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; line-height: 1.6; }
-#circle-login-dialog button:not([hidden]) + button:not([hidden]) { margin-inline-start: 8px; }
+
+#circle-login-dialog {
+  --circle-muted: #adb8c9;
+  --circle-border: #344154;
+  color-scheme: dark;
+  width: min(424px, calc(100% - 32px));
+  max-height: calc(100dvh - 32px);
+  padding: clamp(18px, 5vw, 30px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--circle-border);
+  border-radius: 20px;
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 20px 48px rgb(0 0 0 / 25%);
+}
+#circle-login-dialog::backdrop { background: rgb(8 11 19 / 78%); }
+.circle-onboarding-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 24px; }
+.circle-onboarding-header .brand-mark { width: 32px; height: 32px; }
+#circle-login-dialog .btn { min-height: 44px; white-space: normal; box-shadow: none; }
+#circle-login-dialog .btn:hover { transform: none; }
+#circle-login-dialog .btn:disabled { cursor: default; opacity: .65; }
+#circle-login-dialog .btn[data-loading-label]::before {
+  content: '';
+  width: 12px;
+  height: 12px;
+  flex: none;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: circle-onboarding-spin .75s linear infinite;
+}
+@keyframes circle-onboarding-spin { to { transform: rotate(360deg); } }
+#circle-login-dialog .circle-onboarding-close {
+  min-height: 36px;
+  width: 36px;
+  padding: 0;
+  color: var(--circle-muted);
+  background: transparent;
+  font-size: 24px;
+  line-height: 1;
+}
+#circle-login-dialog .circle-onboarding-close:hover { background: var(--panel3); color: var(--text); }
+#circle-login-title { margin: 0; font: 750 1.65rem/1.2 var(--display); letter-spacing: -.035em; }
+#circle-login-description { margin: 8px 0 20px; color: var(--circle-muted); }
+#circle-email-form { display: grid; gap: 16px; }
+#circle-email-form input { width: 100%; min-width: 0; height: 46px; background: var(--bg); border-color: var(--circle-border); font-size: 16px; }
+#circle-login-dialog :is(button, input):focus-visible { outline: 2px solid var(--cyan); outline-offset: 3px; }
+#circle-email-form input[aria-invalid="true"] { border-color: var(--red); }
+.circle-email-error, #circle-login-status { margin: 0 0 12px; color: var(--circle-muted); font-size: 13px; overflow-wrap: anywhere; }
+.circle-email-error { margin: 6px 0 0; }
+.circle-email-error, #circle-login-status[data-error] { color: var(--red); }
+.circle-email-recipient { margin: -8px 0 18px; font-weight: 700; overflow-wrap: anywhere; }
+.circle-email-error:empty, #circle-login-status:empty { margin: 0; }
+.circle-web3-choice, #circle-refresh { width: 100%; margin-top: 12px; }
+.circle-onboarding-links { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 8px; margin-top: 4px; }
+#circle-login-dialog .circle-text-action { color: var(--cyan); background: transparent; padding-inline: 4px; }
+#circle-login-dialog .circle-text-action:hover:enabled { text-decoration: underline; }
+.circle-setup-benefits { list-style: none; margin: 0 0 20px; padding: 0; display: grid; gap: 8px; }
+.circle-setup-benefits li { display: flex; align-items: center; gap: 10px; color: var(--circle-muted); }
+.circle-setup-benefits li::before { content: ''; width: 5px; height: 5px; flex: none; border-radius: 50%; background: var(--cyan); }
+.circle-ready-wallet {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px;
+  margin: 0 0 16px;
+  border-radius: 12px;
+  border: 1px solid var(--circle-border);
+  background: var(--panel2);
+}
+.circle-ready-network { display: block; color: var(--cyan); font-size: 12px; font-weight: 700; padding-bottom: 2px; }
+#circle-login-dialog[data-step="ready"] #circle-login-title::before { content: '✓'; margin-right: 8px; color: var(--green); }
+#circle-login-dialog [hidden] { display: none !important; }
+@media (prefers-reduced-motion: reduce) {
+  #circle-login-dialog :is(button, input) { transition: none; }
+  #circle-login-dialog .btn[data-loading-label]::before { animation: none; }
+}
 
 #circle-review-dialog, #circle-arc-token-picker {
   color-scheme: dark;

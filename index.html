@@ -33,17 +33,53 @@
  <p id="wallet-none" hidden>No compatible browser wallet detected. Open Termul in your wallet browser or enable a wallet extension.</p>
  <p id="wallet-connect-status" role="status"></p>
 </dialog>
-<dialog id="circle-login-dialog" class="account-dialog" aria-labelledby="circle-login-title">
- <div class="wallet-dialog-heading"><h2 id="circle-login-title">Continue with Email</h2><form method="dialog"><button class="btn btn-quiet btn-sm">Close</button></form></div>
- <form id="circle-email-form">
-  <label for="circle-email">Email address</label>
-  <input id="circle-email" name="email" type="email" autocomplete="email" required>
-  <button class="btn btn-primary btn-sm" type="submit">Request verification code</button>
- </form>
- <button id="circle-otp-continue" class="btn btn-primary btn-sm" type="button" hidden>Enter code in Circle</button>
- <button id="circle-initialize" class="btn btn-primary btn-sm" type="button" hidden>Approve wallet creation</button>
- <button id="circle-refresh" class="btn btn-quiet btn-sm" type="button" hidden>Check wallet status</button>
- <p id="circle-login-status" class="hint" role="status"></p>
+<dialog id="circle-login-dialog" aria-labelledby="circle-login-title" aria-describedby="circle-login-description">
+ <div class="circle-onboarding-header">
+  <div class="brand"><span class="brand-mark"><img src="/termul-logo.gif" alt=""></span><span>Termul</span></div>
+  <form method="dialog"><button class="btn circle-onboarding-close" aria-label="Close"><span aria-hidden="true">×</span></button></form>
+ </div>
+ <h2 id="circle-login-title" tabindex="-1">Welcome to Termul</h2>
+ <p id="circle-login-description">Your business payments, without borders.</p>
+ <p id="circle-login-status" role="status" aria-atomic="true"></p>
+ <section data-circle-step="email">
+  <form id="circle-email-form" novalidate>
+   <div>
+    <label class="label" for="circle-email">Email address</label>
+    <input id="circle-email" class="field" name="email" type="email" inputmode="email" autocomplete="email" autocapitalize="off" spellcheck="false" maxlength="254" required aria-describedby="circle-email-error">
+    <p id="circle-email-error" class="circle-email-error" aria-live="polite"></p>
+   </div>
+   <button class="btn btn-primary" type="submit">Continue with email</button>
+  </form>
+  <button id="circle-connect-web3" class="btn btn-quiet circle-web3-choice" type="button">Connect Web3 wallet</button>
+ </section>
+ <section data-circle-step="verify" hidden>
+  <p id="circle-otp-email" class="circle-email-recipient"></p>
+  <button id="circle-otp-continue" class="btn btn-primary btn-full" type="button">Verify email</button>
+  <div class="circle-onboarding-links">
+   <button id="circle-otp-resend" class="btn circle-text-action" type="button">Resend code</button>
+   <button id="circle-otp-change" class="btn circle-text-action" type="button">Change email address</button>
+  </div>
+ </section>
+ <section data-circle-step="setup" hidden>
+  <ul id="circle-setup-benefits" class="circle-setup-benefits">
+   <li>You control your assets.</li>
+   <li>Send and receive USDC.</li>
+   <li>No browser extension required.</li>
+  </ul>
+  <button id="circle-initialize" class="btn btn-primary btn-full" type="button" hidden>Set up wallet</button>
+ </section>
+ <section data-circle-step="ready" hidden>
+  <div class="circle-ready-wallet">
+   <div><span class="circle-ready-network">Arc Mainnet</span><code id="circle-ready-address"></code></div>
+   <button id="circle-copy-address" class="btn btn-quiet" type="button" aria-label="Copy wallet address">Copy</button>
+  </div>
+  <button id="circle-open-dashboard" class="btn btn-primary btn-full" type="button">Open dashboard</button>
+ </section>
+ <section data-circle-step="reauth" hidden>
+  <button id="circle-start-reauth" class="btn btn-primary btn-full" type="button">Verify wallet</button>
+  <form method="dialog"><button class="btn circle-text-action btn-full">Maybe later</button></form>
+ </section>
+ <button id="circle-refresh" class="btn btn-primary btn-full" type="button" hidden>Check wallet status</button>
 </dialog>
 <dialog id="circle-review-dialog" class="account-dialog" aria-labelledby="circle-review-title">
  <h2 id="circle-review-title">Review Circle transaction</h2>

@@ -5,6 +5,7 @@ import { isInvoiceReadError } from './payment-result.js';
 import { parseSiweMessage } from 'viem/siwe';
 import { ARC_ANY_SWAP_TOKENS } from './swap-quote.js';
 import { renderReceiptAssets } from './display-assets.js';
+import { configureCircleAppearance, createCircleOnboarding, otpErrorText } from './circle-onboarding.js';
 import { circleSwapStep, renderCircleSwapReview } from './circle-swap-review.js';
 
 const prefix = '/__termul_circle';
@@ -13,10 +14,15 @@ const selectedId = 'circle-email';
 const declined = () => Object.assign(new Error('Wallet approval was declined.'), { code: 4001 });
 const ambiguous = () => Object.assign(new Error('The Circle submission outcome is ambiguous. Check the existing attempt before trying again.'), { code: 'CIRCLE_PENDING' });
 
-export function createCircleWallet({ changed, sessionChanged, production = false, walletApiUrl }) {
+export function createCircleWallet({ changed, sessionChanged, production = false, walletApiUrl, openWeb3 }) {
   const login = document.getElementById('circle-login-dialog');
   const reviewBox = document.getElementById('circle-review-dialog');
-  const message = document.getElementById('circle-login-status');
+  const onboarding = createCircleOnboarding(login);
+  const find = id => document.getElementById(id);
+  const resendButton = find('circle-otp-resend');
+  const submitButton = find('circle-email-form').querySelector('button[type="submit"]');
+  let loginWork, otpFrame, setupStarted = false, reauthMode = false, otpBlockedUntil = 0;
+  const otpCooldowns = new Map();
   const form = document.getElementById('circle-email-form');
   const continueButton = document.getElementById('circle-otp-continue');
   const initButton = document.getElementById('circle-initialize');
@@ -141,7 +147,9 @@ export function createCircleWallet({ changed, sessionChanged, production = false
         signal: AbortSignal.timeout(40_000),
       });
       const result = await response.json();
-      if (!response.ok) throw Object.assign(new Error(result.error || 'Circle Wallet is unavailable.'), { status: response.status, code: result.code });
+      if (!response.ok) throw Object.assign(new Error(result.error || 'Circle Wallet is unavailable.'), {
+        status: response.status, code: result.code, retryAfter: response.headers.get('Retry-After'),
+      });
       return result;
     } catch (error) {
       if (!persistent && error.status === 401 && token && token === auth?.userToken) {
@@ -191,6 +199,8 @@ export function createCircleWallet({ changed, sessionChanged, production = false
     verifiedUntil = 0;
     auth = undefined;
     otp = undefined;
+    otpFrame?.stop();
+    otpFrame = undefined;
     enrollment = undefined;
     wallet = undefined;
     selection = undefined;
@@ -291,9 +301,14 @@ export function createCircleWallet({ changed, sessionChanged, production = false
       type: 'circle', capabilities: Object.freeze({ invoice: managed === true, arcSwap: arcSwap === true,
         arcAnyToken: arcSwap === true && arcAnyToken === true, transferRecovery, exchange: false, injectedProvider: false }),
     };
-    login.close();
     if (!persistent && !restored) void sessionRequest('remember', auth).catch(() => {});
     changed();
+    if (!restored && setupStarted && !reauthMode) {
+      refreshButton.hidden = true;
+      find('circle-ready-address').textContent = result.address.slice(0, 8) + '…' + result.address.slice(-6);
+      onboarding.screen('ready');
+      onboarding.show();
+    } else login.close();
   }
 
   async function refresh() {
@@ -303,63 +318,155 @@ export function createCircleWallet({ changed, sessionChanged, production = false
     if (generation !== sequence) return;
     if (state.wallet) return useWallet(state.wallet);
     const resume = state.state === 'pending' && state.resumable === true;
-    initButton.hidden = state.state !== 'retry' && !resume;
-    initButton.textContent = resume ? 'Continue wallet setup' : 'Approve wallet creation';
-    refreshButton.hidden = false;
-    message.textContent = state.state === 'disabled' ? 'No Arc wallet is available on this account. New wallet setup is disabled.'
-      : state.state === 'retry' ? 'Approve creation of your Arc wallet in Circle.'
-        : resume ? 'Continue your pending Arc wallet setup in Circle.'
-        : 'Circle is still preparing your wallet. Check status again.';
+    const canInitialize = state.state === 'retry' || resume;
+    initButton.hidden = !canInitialize;
+    initButton.textContent = resume ? 'Continue wallet setup' : 'Set up wallet';
+    refreshButton.hidden = canInitialize || state.state === 'disabled';
+    find('circle-setup-benefits').hidden = state.state !== 'retry' || state.priorAttempt === true;
+    if (state.state === 'disabled') {
+      onboarding.screen('setup', { title: 'Wallet unavailable', description: 'This account has no Arc Mainnet wallet. Wallet setup is unavailable here.' });
+    } else if (resume) {
+      onboarding.screen('setup', { title: 'Continue wallet setup', description: 'Finish your existing wallet setup in Circle.' });
+    } else if (!canInitialize) {
+      onboarding.screen('setup', { title: 'Checking your wallet', description: 'Circle is preparing your wallet. Check its status in a moment.' });
+    } else onboarding.screen('setup');
+  }
+
+  function showVerification(email) {
+    find('circle-otp-email').textContent = email;
+    find('circle-otp-email').hidden = false;
+    refreshButton.hidden = true;
+    continueButton.hidden = false;
+    onboarding.screen('verify');
+    onboarding.cooldown(Math.max(otpBlockedUntil, otpCooldowns.get(email.toLowerCase()) ?? 0));
   }
 
   function startOtp() {
+    if (!otp || otp.expired || otpFrame || busy || otpBlockedUntil > Date.now()) return;
     const generation = sequence;
+    const handoff = otp;
     login.close();
+    const frame = {};
+    otpFrame = frame;
+    frame.stop = watchClosedFrame(() => {
+      if (otpFrame === frame) otpFrame = undefined;
+      if (generation === sequence && otp === handoff) onboarding.show();
+    }, { waitForDismissal: true });
     sdk.updateConfigs({ appSettings, loginConfigs: {
       deviceToken: otp.deviceToken, deviceEncryptionKey: otp.deviceEncryptionKey, otpToken: otp.otpToken, email: { email: otp.email },
     } }, (error, result) => {
-      if (generation !== sequence || !otp) return;
+      if (generation !== sequence || otp !== handoff || otpFrame !== frame) return;
       if (error || !result?.userToken || !result.encryptionKey) {
-        message.textContent = 'Circle could not verify the code. Check it or request a new code.';
+        const { text, expired, wait } = otpErrorText(error);
+        onboarding.notice(text, true);
+        if (expired) { handoff.expired = true; continueButton.hidden = true; }
+        if (wait) {
+          otpBlockedUntil = Date.now() + wait;
+          continueButton.hidden = true;
+          onboarding.cooldown(otpBlockedUntil);
+        }
         return;
       }
+      frame.stop();
+      otpFrame = undefined;
+      const pending = loginWork;
       auth = { userToken: result.userToken, encryptionKey: result.encryptionKey };
-      if (persistent) enrollment = { ...auth, refreshToken: result.refreshToken, deviceId: otp.deviceId };
+      if (persistent) enrollment = { ...auth, refreshToken: result.refreshToken, deviceId: handoff.deviceId };
       otp = undefined;
       sdk.updateConfigs({ appSettings });
       sdk.setAuthentication(auth);
-      refreshButton.hidden = false;
-      void runLogin(refresh);
-    });
-    watchClosedFrame(() => {
-      if (generation === sequence && !selection && !login.open) login.showModal();
+      void Promise.resolve(pending).then(() => {
+        if (generation !== sequence) return;
+        onboarding.screen('verify', { title: 'Checking your wallet', description: 'We’re looking for your Arc Mainnet wallet.' });
+        find('circle-otp-email').hidden = true;
+        continueButton.hidden = true;
+        find('circle-otp-resend').hidden = true;
+        find('circle-otp-change').hidden = true;
+        refreshButton.hidden = false;
+        onboarding.show();
+        return runLogin(refresh, 'Checking wallet…', refreshButton);
+      });
     });
     try { sdk.verifyOtp(); }
-    catch { if (!login.open) login.showModal(); message.textContent = 'Circle verification could not open.'; }
-  }
-
-  async function runLogin(work) {
-    if (busy) return;
-    busy = true;
-    const buttons = [...login.querySelectorAll('button[type="button"], button[type="submit"]')];
-    buttons.forEach(button => { button.disabled = true; });
-    try { await work(); }
-    catch (error) {
-      if (!login.open && !selection) login.showModal();
-      message.textContent = error.message;
-    } finally {
-      buttons.forEach(button => { button.disabled = false; });
-      busy = false;
+    catch {
+      frame.stop();
+      otpFrame = undefined;
+      onboarding.notice('Circle verification could not open. Try again.', true);
+      onboarding.show();
     }
   }
 
-  function watchClosedFrame(closed) {
+  function runLogin(work, loading, button) {
+    if (busy) return loginWork;
+    const generation = sequence;
+    busy = true;
+    onboarding.setBusy(loading, button);
+    loginWork = Promise.resolve().then(work).catch(() => {
+      if (generation !== sequence) return;
+      onboarding.notice('We couldn’t finish this step. Check your connection and try again.', true);
+      onboarding.show();
+    }).finally(() => {
+      busy = false;
+      loginWork = undefined;
+      onboarding.setBusy();
+    });
+    return loginWork;
+  }
+
+  async function sendOtp(email, previous = otp, { native = false, resend = false } = {}) {
+    if (busy) return;
+    const emailKey = email.toLowerCase();
+    if (Math.max(otpCooldowns.get(emailKey) ?? 0, otpBlockedUntil) > Date.now()) {
+      onboarding.notice('Wait before requesting another code.', true);
+      return;
+    }
+    let next;
+    await runLogin(async () => {
+      const generation = sequence;
+      try {
+        await loadSdk();
+        const deviceId = previous?.deviceId ?? await sdk.getDeviceId();
+        const result = await request('otp', { email, deviceId });
+        if (generation !== sequence || otp !== previous) return;
+        next = { ...result, email, deviceId };
+        otp = next;
+        if (!production) otpCooldowns.set(emailKey, Date.now() + 30_000);
+        showVerification(email);
+        onboarding.notice(resend ? 'A new code is on its way. Use the latest email.' : '');
+      } catch (error) {
+        if (generation !== sequence || otp !== previous) return;
+        if (error.status === 429 || Number(error.code) === 155142) {
+          const headerWait = /^\d+$/.test(error.retryAfter ?? '') ? Number(error.retryAfter) * 1000
+            : Math.max(0, Date.parse(error.retryAfter) - Date.now()) || 0;
+          const wait = Number(error.code) === 155142 ? 3_600_000
+            : headerWait || (!production && error.message === 'Wait 30 seconds between OTP emails.' ? 30_000 : 0);
+          if (wait > 0) {
+            const until = Date.now() + wait;
+            otpCooldowns.set(emailKey, until);
+            onboarding.cooldown(until);
+          }
+          onboarding.notice('Too many code requests. Wait and try again.', true);
+        } else if (error.status === 403) {
+          onboarding.notice('Email sign-in is unavailable for this address.', true);
+        } else onboarding.notice('We couldn’t send a code. Check your connection and try again.', true);
+      }
+    }, 'Sending code…', resend ? resendButton : submitButton);
+    if (native && next && otp === next) {
+      otpFrame?.stop();
+      otpFrame = undefined;
+      startOtp();
+    }
+  }
+
+  function watchClosedFrame(closed, { waitForDismissal = false } = {}) {
     let iframe;
     const observer = new MutationObserver(() => {
       iframe ??= document.getElementById('sdkIframe');
       if (iframe && !iframe.isConnected) stop(true);
     });
-    const timer = setTimeout(() => stop(true), 120_000);
+    const timer = setTimeout(() => {
+      if (!waitForDismissal || !iframe?.isConnected) stop(true);
+    }, 120_000);
     function stop(cancelled = false) {
       observer.disconnect();
       clearTimeout(timer);
@@ -397,35 +504,70 @@ export function createCircleWallet({ changed, sessionChanged, production = false
     });
   }
 
+  const setEmailScreen = () => {
+    otp = undefined;
+    refreshButton.hidden = true;
+    resendButton.hidden = false;
+    find('circle-otp-change').hidden = false;
+    find('circle-connect-web3').hidden = reauthMode;
+    onboarding.emailValidation();
+    onboarding.screen('email', reauthMode ? { title: 'Verify your wallet', description: 'Enter the email address you use for this wallet.' } : {});
+  };
+  onboarding.email.addEventListener('input', () => {
+    onboarding.emailValidation();
+    onboarding.notice();
+  });
   form.addEventListener('submit', event => {
     event.preventDefault();
-    void runLogin(async () => {
-      const generation = sequence;
-      const email = form.elements.email.value.trim();
-      const deviceId = await sdk.getDeviceId();
-      const result = await request('otp', { email, deviceId });
-      if (generation !== sequence) return;
-      otp = { ...result, email, deviceId };
-      continueButton.hidden = false;
-      message.textContent = 'Check your inbox for the Circle verification code.';
-    });
+    if (busy) return;
+    const email = onboarding.email.value.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !onboarding.email.validity.valid) {
+      onboarding.emailValidation(email ? 'Enter a valid email address.' : 'Enter your email address.');
+      onboarding.email.focus();
+      return;
+    }
+    void sendOtp(email);
   });
   continueButton.addEventListener('click', startOtp);
-  refreshButton.addEventListener('click', () => void runLogin(refresh));
+  resendButton.addEventListener('click', () => {
+    if (otp) void sendOtp(otp.email, otp, { resend: true });
+  });
+  find('circle-otp-change').addEventListener('click', setEmailScreen);
+  find('circle-start-reauth').addEventListener('click', setEmailScreen);
+  find('circle-connect-web3').addEventListener('click', () => { login.close(); openWeb3(); });
+  find('circle-open-dashboard').addEventListener('click', () => {
+    login.close();
+    window.arusPayApi?.navigate('dashboard');
+    document.querySelector('#workspace [data-wallet-menu]:not(.hidden)')?.focus();
+  });
+  find('circle-copy-address').addEventListener('click', async () => {
+    if (!wallet) return;
+    try {
+      await navigator.clipboard.writeText(wallet.address);
+      onboarding.notice('Wallet address copied.');
+    } catch {
+      onboarding.notice('Couldn’t copy the address. You can copy it from Wallet account.', true);
+    }
+  });
+  refreshButton.addEventListener('click', () => void runLogin(refresh, 'Checking wallet…', refreshButton));
   initButton.addEventListener('click', () => void runLogin(async () => {
     const generation = sequence;
-    initButton.hidden = true;
+    setupStarted = true;
     const result = await request('initialize');
     if (generation !== sequence) return;
     if (result.wallet) return useWallet(result.wallet);
+    let dismissed = false;
     if (result.challengeId) {
       login.close();
-      try { await approve(result.challengeId); } catch { /* Reconcile the initialized wallet. */ }
+      try { await approve(result.challengeId); } catch { dismissed = true; }
     }
     if (generation !== sequence) return;
-    if (!login.open) login.showModal();
+    onboarding.show();
+    initButton.hidden = true;
+    refreshButton.hidden = false;
     await refresh();
-  }));
+    if (dismissed && !selection) onboarding.notice('Setup was interrupted. You can check its status or continue when you’re ready.');
+  }, 'Opening Circle…', initButton));
 
   async function authenticatePersistent({ fresh = false } = {}) {
     if (!activeAccount()) throw new Error('Sign in to Termul again.');
@@ -453,7 +595,6 @@ export function createCircleWallet({ changed, sessionChanged, production = false
       } catch (error) {
         if (error.code === 'WALLET_REAUTH' && selected === selection) {
           await openLogin(true);
-          message.textContent = walletMessage;
         }
         throw error;
       }
@@ -565,33 +706,9 @@ Calldata hash ${review.calldataHash}` :
     await loadConfig();
     const { W3SSdk } = await import(/* @vite-ignore */ (production ? '/assets/termul-circle-sdk.js' : prefix + '/sdk.js'));
     sdk = new W3SSdk({ appSettings });
-    const theme = getComputedStyle(document.documentElement);
-    const color = name => theme.getPropertyValue('--' + name).trim();
-    sdk.setThemeColor?.({
-      bg: color('panel'), backdrop: color('bg'), backdropOpacity: 0.78, divider: '#334056',
-      textMain: color('text'), textMain2: color('text'), textAuxiliary: '#b5bfd1', textAuxiliary2: '#b5bfd1',
-      textSummary: color('text'), textSummaryHighlight: color('cyan'), textDetailToggle: color('cyan'),
-      textInteractive: color('cyan'), interactiveBg: color('panel3'), tooltipText: color('text'), tooltipBg: color('panel3'),
-      success: color('green'), error: color('red'), textPlaceholder: '#a4b1c5',
-      inputText: color('text'), inputBg: color('panel2'), inputBgDisabled: color('panel3'), inputBorderFocused: color('cyan'),
-      dropdownBg: color('panel2'), dropdownBorderIsOpen: color('cyan'),
-      mainBtnText: color('bg'), mainBtnTextOnHover: color('bg'), mainBtnBg: color('cyan'), mainBtnBgOnHover: color('cyan2'),
-      mainBtnBgDisabled: color('panel3'), mainBtnTextDisabled: '#a4b1c5',
-      secondBtnText: color('text'), secondBtnBorder: '#53647e', secondBtnTextOnHover: color('cyan'),
-      secondBtnBorderOnHover: color('cyan'), secondBtnBgOnHover: color('panel3'),
-      plainBtnText: color('cyan'), plainBtnTextOnHover: color('text'),
-      pinDotBase: color('panel2'), pinDotBaseBorder: '#a4b1c5', pinDotActivated: color('cyan'), enteredPinText: color('text'),
-    });
+    configureCircleAppearance(sdk);
     sdk.setOnResendOtpEmail(() => {
-      if (!otp) return;
-      const { email, deviceId } = otp;
-      const generation = sequence;
-      void runLogin(async () => {
-        const next = await request('otp', { email, deviceId });
-        if (generation !== sequence || !otp) return;
-        otp = { ...next, email, deviceId };
-        startOtp();
-      });
+      if (otp) void sendOtp(otp.email, otp, { native: true, resend: true });
     });
   }
 
@@ -610,25 +727,27 @@ Calldata hash ${review.calldataHash}` :
 
 
   async function openLogin(reauthenticate = false) {
-    if (login.open || busy) return;
+    if (login.open || busy || otpFrame) return;
+    reauthMode = reauthenticate;
+    setupStarted = false;
+    onboarding.email.value = '';
+    setEmailScreen();
+    if (reauthenticate) onboarding.screen('reauth');
     if (persistent && signingOut) {
       try { await signOut(); } catch (error) {
-        login.showModal();
-        message.textContent = error.message;
+        onboarding.show();
+        onboarding.notice(error.message, true);
         return;
       }
     }
     if (!reauthenticate && !persistent) signOut();
-    continueButton.hidden = true;
-    initButton.hidden = true;
-    refreshButton.hidden = true;
-    message.textContent = reauthenticate ? walletMessage : '';
-    login.showModal();
-    await runLogin(loadSdk);
+    if (reauthenticate) find('account-dialog').close();
+    onboarding.show();
   }
 
   return {
     selection: () => selection,
+    onboardingOpen: () => login.open || busy || Boolean(otpFrame),
     signOut,
     async open() {
       await loadConfig().catch(() => {});
@@ -642,8 +761,8 @@ Calldata hash ${review.calldataHash}` :
           }
         } catch (error) {
           if (signingOut) {
-            login.showModal();
-            message.textContent = error.message;
+            onboarding.show();
+            onboarding.notice(error.message, true);
             return;
           }
         }
