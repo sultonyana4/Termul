@@ -2,12 +2,16 @@ import {
   createPublicClient,
   decodeEventLog,
   encodeFunctionData,
+  erc20Abi,
   formatUnits,
   getAddress,
   http,
+  isAddress,
   numberToHex,
+  zeroAddress,
 } from 'viem';
 import { assertWalletProvider, sameWallet } from './wallet-provider.js';
+import { SWAP_TOKENS } from './swap-quote.js';
 import {
   createPaymentSubmissionGate,
   getPaymentDisplayState,
@@ -1388,13 +1392,37 @@ let walletProviderProbeRequest = 0;
 let paymentRenderRequest = 0;
 let dashboardSyncRequest = 0;
 
-function setWalletBalance(value, message, error = '', exact = '') {
+function setAssetBalance(symbol, value, message, exact = '') {
+  const key = symbol.toLowerCase();
+  const balance = $(`#wallet-asset-${key}`);
+  const status = $(`#wallet-asset-${key}-state`);
+  if (balance) { balance.textContent = value; balance.title = exact; }
+  if (status) status.textContent = message;
+}
+
+function setNativeBalance(value, message, compact = '—') {
   const balance = $('#wallet-balance');
   const status = $('#wallet-balance-state');
-  if (balance) { balance.textContent = value; balance.title = exact; }
-  if (status) {
-    status.textContent = message;
-    status.title = error;
+  const exact = value === null ? '' : formatUsdc(value);
+  if (balance) { balance.textContent = compact; balance.title = exact ? exact + ' USDC' : ''; }
+  if (status) status.textContent = exact ? `Native USDC balance · ${networkName}` : message;
+  setAssetBalance('USDC', exact || '—', message);
+}
+
+function resetWalletBalances(message, assetMessage) {
+  setNativeBalance(null, message);
+  setAssetBalance('USDC', '—', assetMessage);
+  setAssetBalance('EURC', '—', assetMessage);
+}
+
+async function publishBalance(read, active, render) {
+  try {
+    const value = await read;
+    if (active()) render(value, value === 0n ? 'Zero balance' : '');
+  } catch (error) {
+    if (!active()) return;
+    const retryable = ['rate-limit', 'transport'].includes(arcReadFailure(error));
+    render(null, retryable ? 'Temporarily unavailable · refresh to retry' : 'Could not read balance · refresh to retry');
   }
 }
 
@@ -1458,21 +1486,22 @@ async function readArcDashboard(address) {
   clearTimeout(historyTimer);
   if (!address || !canReadWalletDashboard() || activeWalletSelection?.chainId !== CHAIN_ID) {
     dashboardSyncRequest++;
-    setWalletBalance('—', 'Verify your wallet to read its balance.');
+    resetWalletBalances('Verify your wallet to read its balance.', 'Unavailable');
     setInvoiceSyncStatus('Verify your wallet to sync Arc invoices.');
     const button = $('#refresh-chain-sync');
     if (button) button.disabled = false;
     return;
   }
   const safeAddress = getAddress(address);
+  const selection = activeWalletSelection;
   activeWalletAddress = safeAddress;
   const request = ++dashboardSyncRequest;
-  const active = () => request === dashboardSyncRequest && canReadWalletDashboard();
+  const active = () => request === dashboardSyncRequest && sameWallet(selection, window.termulWallet?.getSelection()) && canReadWalletDashboard();
   const localIndex = import.meta.env.TERMUL_LOCAL_CIRCLE;
   const readHistory = !localIndex || !$('#dashboard-view').classList.contains('hidden');
   const refreshButton = $('#refresh-chain-sync');
   if (refreshButton) refreshButton.disabled = true;
-  setWalletBalance('—', `Reading ${networkName}…`);
+  resetWalletBalances(`Reading ${networkName}…`, 'Loading…');
   if (readHistory && (!localIndex || !window.arusPayApi?.getInvoices().length)) {
     setInvoiceSyncStatus(`Syncing invoice events from ${networkName}…`);
     window.arusPayApi?.setInvoiceSyncState('loading');
@@ -1482,22 +1511,21 @@ async function readArcDashboard(address) {
     if (arcNetwork.error) throw new Error(arcNetwork.error);
     if (await readArc(() => publicClient.getChainId(), { active }) !== CHAIN_ID) throw new Error('The RPC endpoint returned an unexpected chain ID.');
   });
-  const [balanceResult, invoicesResult] = await Promise.allSettled([
-    verifiedChain.then(() => readArc(() => publicClient.getBalance({ address: safeAddress }), { active })),
+  const rpcRead = read => verifiedChain.then(() => readArc(read, { active }));
+  const eurc = SWAP_TOKENS.EURC;
+  const [, , invoicesResult] = await Promise.allSettled([
+    publishBalance(rpcRead(() => publicClient.getBalance({ address: safeAddress })), active, (value, message) => {
+      if (value === null) return setNativeBalance(null, message);
+      const [whole, fraction] = formatUsdc(value).split('.');
+      const compact = fraction.slice(0, 6).replace(/0+$/, '').padEnd(2, '0');
+      setNativeBalance(value, message, value > 0n && value < 1_000_000_000_000n ? '<0.000001' : whole + '.' + compact);
+    }),
+    publishBalance(rpcRead(() => publicClient.readContract({
+      address: eurc.address, abi: erc20Abi, functionName: 'balanceOf', args: [safeAddress],
+    })), active, (value, message) => setAssetBalance('EURC', value === null ? '—' : formatUnits(value, eurc.decimals), message)),
     localIndex ? (readHistory ? syncLocalHistory(safeAddress, active) : null) : verifiedChain.then(() => syncMerchantInvoices(safeAddress, active)),
   ]);
   if (!active()) return;
-
-  if (balanceResult.status === 'fulfilled') {
-    const exact = formatUsdc(balanceResult.value);
-    const [whole, fraction] = exact.split('.');
-    const compact = fraction.slice(0, 6).replace(/0+$/, '').padEnd(2, '0');
-    setWalletBalance(balanceResult.value > 0n && balanceResult.value < 1_000_000_000_000n ? '<0.000001' : whole + '.' + compact,
-      `Native USDC balance · ${networkName}`, '', exact + ' USDC');
-  } else {
-    const message = balanceResult.reason?.shortMessage || balanceResult.reason?.message || `${networkName} balance could not be read.`;
-    setWalletBalance('—', 'Balance unavailable · refresh to retry', message);
-  }
 
   if (invoicesResult.status === 'fulfilled' && !import.meta.env.TERMUL_LOCAL_CIRCLE) {
     const { invoices: syncedInvoices, missingMetadata } = invoicesResult.value;
@@ -1530,14 +1558,15 @@ $('#refresh-chain-sync')?.addEventListener('click', () => {
 window.termulInvoiceWalletChanged = (selection) => {
   if (!sameWallet(activeWalletSelection, selection)) { transactionDialog.clear(); merchantScan = null; dashboardSync = null; }
   activeWalletSelection = selection;
-  activeWalletAddress = selection ? getAddress(selection.address) : null;
+  const address = selection?.address;
+  activeWalletAddress = isAddress(address) && address.toLowerCase() !== zeroAddress ? getAddress(address) : null;
   dashboardSyncRequest++;
   void checkActiveWalletProvider(selection);
   if (activeWalletAddress) {
     void refreshArcDashboard();
   } else {
     window.arusPayApi?.setInvoiceSyncState('disconnected');
-    setWalletBalance('—', 'Connect a wallet to read its balance.');
+    resetWalletBalances('Connect a wallet to read its balance.', 'Unavailable');
     setInvoiceSyncStatus('Connect a wallet to sync Arc invoices.');
   }
 };

@@ -9,6 +9,7 @@
 <link rel="stylesheet" href="/src/app-ui.css">
 <link rel="stylesheet" href="/src/public-dashboard.css">
 <link rel="stylesheet" href="/src/invoice-form.css">
+<link rel="stylesheet" href="/src/wallet-dashboard.css">
 <style>
 .chart-card{min-height:265px}.chart-area{height:132px;position:relative;margin:16px 0 7px;padding:0 4px}.chart-grid{position:absolute;inset:0 0 18px;display:flex;flex-direction:column;justify-content:space-between}.chart-grid i{height:1px;background:rgba(176,194,221,.07)}.chart-svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}.chart-months{position:absolute;bottom:0;left:0;right:0;display:flex;justify-content:space-between;color:#617086;font-size:9px}.chart-legend{display:flex;gap:15px;align-items:center;color:var(--muted);font-size:10px;margin-top:9px}.legend-dot{width:7px;height:7px;display:inline-block;border-radius:50%;background:var(--cyan);margin-right:5px}.legend-dot.violet{background:var(--violet)}.activity-panel{margin-top:16px}.activity-list{display:grid}.activity-item{display:flex;align-items:center;gap:10px;padding:12px 0;border-bottom:1px solid rgba(176,194,221,.07)}.activity-item:last-child{border-bottom:0}.activity-mark{width:29px;height:29px;border-radius:9px;background:rgba(101,228,208,.09);color:var(--cyan);display:grid;place-items:center}.activity-mark svg{width:14px;height:14px}.activity-copy{min-width:0;flex:1;overflow-wrap:anywhere}.activity-copy strong{font-size:13px;display:block;font-weight:600}.activity-copy span{font-size:12px;color:var(--muted)}.activity-amount{font-size:12px;font-weight:700;color:#d9e1ec}
 /* Create invoice */
@@ -116,6 +117,27 @@
  </form>
  <p class="hint" id="account-verification-status" role="status"></p>
  <button class="btn btn-quiet btn-sm" id="sign-out" type="button">Disconnect wallet</button>
+</dialog>
+<dialog id="deposit-dialog" class="app-dialog" aria-labelledby="deposit-title" aria-describedby="deposit-description">
+ <header class="account-header">
+  <h2 id="deposit-title" tabindex="-1">Deposit funds</h2>
+  <form method="dialog"><button class="btn btn-quiet btn-sm" type="submit">Close</button></form>
+ </header>
+ <p id="deposit-description">Choose how to fund your wallet.</p>
+ <div id="deposit-methods" class="deposit-methods">
+  <button class="wallet-choice" id="deposit-crypto" type="button"><strong>Transfer crypto</strong><small>Receive USDC from another wallet.</small></button>
+  <button class="wallet-choice" type="button" disabled><strong>Buy with fiat</strong><small>Coming later</small></button>
+ </div>
+ <div id="deposit-receive" hidden>
+  <p class="deposit-warning">Send USDC using Arc Mainnet only. Transfers using an unsupported network may result in loss of funds.</p>
+  <canvas id="deposit-qr" role="img" aria-label="Receiving wallet address QR code"></canvas>
+  <p class="deposit-address-label">Receiving address</p>
+  <code class="wallet-address mono" id="deposit-address"></code>
+  <p class="hint">This QR code shares your address. Select USDC and Arc Mainnet in your sending wallet or exchange.</p>
+  <p class="hint">No Termul deposit fee. Your sending wallet or exchange may charge network fees.</p>
+  <div class="deposit-actions"><button class="btn btn-quiet" id="deposit-back" type="button">Back</button><button class="btn btn-primary" id="deposit-copy" type="button">Copy address</button></div>
+ </div>
+ <p id="deposit-feedback" class="hint" role="status"></p>
 </dialog>
 <dialog id="transaction-dialog" class="app-dialog" aria-labelledby="transaction-title" aria-describedby="transaction-message">
  <div class="dialog-content">
@@ -285,6 +307,10 @@
  </section>
 </section>
 <section id="welcome-view" class="view">
+ <section class="panel wallet-network-prompt hidden" id="wallet-network-prompt" aria-labelledby="wallet-network-title">
+  <div><h2 id="wallet-network-title">Use Arc Mainnet for deposits</h2><p>Switch your connected wallet to Arc Mainnet to open your Arc wallet dashboard.</p><p id="wallet-network-feedback" class="hint" role="status"></p></div>
+  <button class="btn btn-quiet" id="switch-for-dashboard" data-switch-network type="button">Switch to Arc Mainnet</button>
+ </section>
  <div class="public-hero">
   <span class="pill"><i class="network-orb"></i> Arc Mainnet</span>
   <h1>Send invoices.<br>Get paid in USDC.</h1>
@@ -306,17 +332,38 @@
  <p id="wallet-verification-status" class="hint" role="status"></p>
 </section>
 <section id="dashboard-view" class="view hidden">
-<div class="page-heading"><div><h1>Overview</h1><p>Your invoices and payment activity.</p></div><div class="heading-actions"><button class="btn btn-primary" data-nav="create"><svg class="icon" viewBox="0 0 24 24" fill="none"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg> Create invoice</button></div></div>
+<header class="page-heading"><div><h1>Wallet</h1><p>Manage your Arc wallet and see recent Termul activity.</p></div></header>
+<div class="wallet-summary">
+ <section class="panel wallet-overview" aria-labelledby="wallet-overview-title">
+  <div class="wallet-overview-heading"><h2 id="wallet-overview-title">USDC balance</h2><span class="network-tag"><i class="network-orb" aria-hidden="true"></i><span data-arc-name>Arc Mainnet</span></span></div>
+  <div class="wallet-primary-value" aria-describedby="wallet-balance-state"><span id="wallet-balance">—</span><span>USDC</span></div>
+  <div class="wallet-balance-details"><p id="wallet-balance-state" role="status">Connect a wallet to read its balance.</p><button class="table-link" id="refresh-chain-sync" type="button">Refresh</button></div>
+  <div class="wallet-identity"><div><span class="label">Wallet address</span><code id="dashboard-address" class="wallet-address mono"></code></div><button class="btn btn-quiet btn-sm" id="dashboard-copy" type="button" disabled>Copy address</button></div>
+  <div class="wallet-funding"><button class="btn btn-primary" id="wallet-deposit" type="button" disabled>Deposit</button><button class="btn btn-quiet" type="button" disabled aria-describedby="withdraw-note">Withdraw</button></div>
+  <p class="hint" id="withdraw-note">Withdrawals are coming later.</p>
+  <p class="hint" id="wallet-address-feedback" role="status"></p>
+ </section>
+ <section class="panel wallet-assets" aria-labelledby="wallet-assets-title">
+  <div class="panel-head"><div><h2 id="wallet-assets-title">Assets</h2><p data-arc-name>Arc Mainnet</p></div></div>
+  <ul>
+   <li><img class="token-icon" src="/brand/usdc.svg" width="32" height="32" alt=""><div><strong>USDC</strong><small>Native USDC</small></div><div class="wallet-asset-value"><strong id="wallet-asset-usdc">—</strong><small id="wallet-asset-usdc-state" role="status">Unavailable</small></div></li>
+   <li><img class="token-icon" src="/brand/eurc.svg" width="32" height="32" alt=""><div><strong>EURC</strong><small>Euro Coin</small></div><div class="wallet-asset-value"><strong id="wallet-asset-eurc">—</strong><small id="wallet-asset-eurc-state" role="status">Unavailable</small></div></li>
+  </ul>
+ </section>
+</div>
+<section class="panel wallet-activity" aria-labelledby="wallet-activity-title">
+ <div class="panel-head"><div><h2 id="wallet-activity-title">Recent wallet activity</h2><p>Verified Termul invoice activity on <span data-arc-name>Arc Mainnet</span>.</p></div></div>
+ <div class="panel-body activity-list" id="activity-list"></div>
+</section>
+<div class="page-heading wallet-invoice-heading"><div><h2>Invoice overview</h2><p>Your invoices and payment activity.</p></div><div class="heading-actions"><button class="btn btn-primary" data-nav="create"><svg class="icon" viewBox="0 0 24 24" fill="none"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg> Create invoice</button></div></div>
 <div class="metric-grid">
 <article class="metric-card"><div class="metric-head">Total received <span class="metric-icon"><svg viewBox="0 0 24 24" fill="none"><path d="M4 17 10 11l4 4 6-8M14 7h6v6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span></div><div class="metric-value"><span id="received-total">—</span><span style="font-size:13px;color:#9ca9bb"> USDC</span></div><div class="metric-foot" id="received-foot">Connect a wallet to sync invoice payments</div></article>
 <article class="metric-card"><div class="metric-head">Outstanding <span class="metric-icon" style="color:var(--amber);background:rgba(242,200,115,.09)"><svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8"/><path d="M12 7v5l3 2" stroke="currentColor" stroke-width="1.8"/></svg></span></div><div class="metric-value"><span id="outstanding-total">—</span><span style="font-size:13px;color:#9ca9bb"> USDC</span></div><div class="metric-foot">Across <span id="pending-count">—</span> open invoices on Arc</div></article>
 <article class="metric-card"><div class="metric-head">Confirmed payments <span class="metric-icon" style="color:var(--green);background:rgba(131,230,173,.08)"><svg viewBox="0 0 24 24" fill="none"><path d="m5 12 4 4L19 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.5"/></svg></span></div><div class="metric-value" id="paid-count">—</div><div class="metric-foot">Receipt, event, and state verified</div></article>
 <article class="metric-card"><div class="metric-head">Avg. payment time <span class="metric-icon" style="color:var(--violet);background:rgba(145,133,255,.1)"><svg viewBox="0 0 24 24" fill="none"><path d="M12 8v4l3 2M21 12a9 9 0 1 1-2.6-6.4M21 4v5h-5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span></div><div class="metric-value"><span id="avg-payment-time">—</span></div><div class="metric-foot" id="avg-payment-foot">Awaiting verified payments</div></article>
-<article class="metric-card"><div class="metric-head">Wallet balance <span class="metric-icon"><svg viewBox="0 0 24 24" fill="none"><rect x="3" y="5" width="18" height="14" rx="3" stroke="currentColor" stroke-width="1.8"/><path d="M3 9h18M15.5 14h2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></span></div><div class="metric-value"><span id="wallet-balance">—</span><span style="font-size:13px;color:#9ca9bb"> USDC</span></div><div class="metric-foot" style="display:flex;justify-content:space-between;align-items:center;gap:6px"><span id="wallet-balance-state" aria-live="polite">Connect a wallet to read its balance.</span><button class="table-link" id="refresh-chain-sync" type="button">Refresh</button></div></article>
 </div>
 <div class="dashboard-grid"><section class="panel"><div class="panel-head"><div><h2>Invoices</h2><p>On-chain records for the connected wallet. <span id="invoice-sync-status" role="status" aria-live="polite">Connect a wallet to sync Arc invoices.</span></p></div><button class="btn btn-quiet btn-sm" data-nav="create">Create invoice <span>→</span></button></div><div id="invoice-list" class="table-wrap" role="region" aria-label="Invoice list" tabindex="-1"><div id="invoice-empty" class="empty-state"><strong>Connect a wallet</strong><span>Invoice data appears after a successful <span data-arc-name>Arc Mainnet</span> sync.</span><button class="btn btn-primary btn-sm" data-nav="create">Create invoice</button></div><table id="invoice-table" class="invoice-table hidden"><thead><tr><th>Client</th><th>Amount</th><th>Status</th><th>Due date</th><th></th></tr></thead><tbody id="invoice-rows"></tbody></table></div></section>
 <section class="panel chart-card"><div class="panel-head"><div><h2>Payment activity</h2><p>Confirmed payments from <span data-arc-name>Arc Mainnet</span>.</p></div></div><div class="panel-body"><div class="empty-state" id="payment-activity-empty"><strong>Connect a wallet</strong><span>Confirmed payment data appears after a successful <span data-arc-name>Arc Mainnet</span> sync.</span></div></div></section></div>
-<section class="panel activity-panel"><div class="panel-head"><div><h2>Activity</h2><p>Invoice activity confirmed on <span data-arc-name>Arc Mainnet</span>.</p></div></div><div class="panel-body activity-list" id="activity-list"><div class="empty-state"><strong>Connect a wallet</strong><span>Activity appears after a successful <span data-arc-name>Arc Mainnet</span> sync.</span></div></div></section>
 </section>
 <section id="create-view" class="view hidden" aria-labelledby="create-invoice-title">
  <header class="page-heading">
@@ -409,7 +456,6 @@ function usdInvoice(invoice){const base=invoiceBase(invoice);return base===null?
 function showToast(message){const toast=$('#toast');$('#toast-text').textContent=message;toast.classList.remove('hidden');clearTimeout(toastTimer);toastTimer=setTimeout(()=>toast.classList.add('hidden'),2800)}
 function escapeHtml(value){return String(value??'').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]))}
 function formatDate(value){if(!value)return 'Not set';const date=new Date(value.length===10?`${value}T12:00:00`:value);return Number.isNaN(date.getTime())?'Not set':date.toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric'})}
-function formatTimestamp(value){const date=new Date(value);return Number.isNaN(date.getTime())?'':date.toLocaleString('en-US',{month:'short',day:'numeric',year:'numeric',hour:'numeric',minute:'2-digit'})}
 const hasWalletProof=()=>connectedWallet?.chainId===5042&&Boolean(window.termulWallet?.session.isAuthenticated());
 const hasMerchantAccess=()=>connectedWallet?.chainId===5042&&Boolean(window.termulWallet?.session.hasAccountAccess?.()??hasWalletProof());
 function navigate(target){
@@ -424,6 +470,8 @@ function navigate(target){
  $('#workspace-access').classList.toggle('hidden',!gated);
  $('#dashboard-view').classList.toggle('hidden',!authorized||target!=='dashboard');
  $('#create-view').classList.toggle('hidden',target!=='create'||gated);
+ $('#wallet-network-prompt').classList.toggle('hidden',connectedWallet?.type!=='external'||connectedWallet.chainId===5042);
+ window.termulWalletDashboard?.sync(target==='dashboard'&&authorized);
  $('#swap-view').classList.toggle('hidden',target!=='swap');
  if(changed)document.scrollingElement?.scrollTo?.(0,0);
  window.termulSwapTabsChanged?.(target==='swap');
@@ -472,11 +520,7 @@ function renderDashboard(){
  const paymentActivity=$('#payment-activity-empty');
  if(!dataAvailable&&!paidInvoices.length){const messages={partial:['Invoice history is still syncing','Verified payments appear as they are indexed.'],loading:['Syncing payment activity','Waiting for an on-chain invoice read.'],error:['Payment activity unavailable','Could not verify payment data. Refresh to retry.'],disconnected:['Connect a wallet',`Confirmed activity appears after a successful ${arcNetworkName()} sync.`],invalid:['Payment activity unavailable','A verified invoice amount could not be parsed.']};const [title,description]=messages[displayState]||messages.disconnected;paymentActivity.classList.add('empty-state');paymentActivity.innerHTML=`<strong>${title}</strong><span>${description}</span>`}
  else{paymentActivity.classList.toggle('empty-state',!paidInvoices.length);paymentActivity.innerHTML=paidInvoices.length?paidInvoices.map(invoice=>`<div class="activity-item"><span class="activity-mark">✓</span><div class="activity-copy"><strong>Payment confirmed</strong><span>${escapeHtml(invoice.id)} · <a class="table-link" href="${escapeHtml(invoice.paymentExplorerUrl)}" target="_blank" rel="noreferrer">View receipt</a></span></div><span class="activity-amount">${usdInvoice(invoice)} USDC</span></div>`).join(''):'<strong>No confirmed payment activity</strong><span>Confirmed payment data will appear here.</span>'}
- const events=visibleInvoices.length?visibleInvoices.filter(invoice=>invoice.createdAt).map(invoice=>({at:invoice.createdAt,name:invoice.name,id:invoice.id,amount:invoice.amount,amountBase:invoice.amountBase})):[];
- events.sort((a,b)=>new Date(b.at)-new Date(a.at));const activity=$('#activity-list');
- if(!dataAvailable&&!events.length){const messages={partial:['Invoice history is still syncing','Verified events appear as they are indexed.'],loading:['Syncing Arc activity','Checking the deployed invoice contract.'],error:['Arc activity unavailable','Could not verify invoice activity. Refresh to retry.'],disconnected:['Connect a wallet',`Activity appears after a successful ${arcNetworkName()} sync.`],invalid:['Arc activity unavailable','A verified invoice amount could not be parsed.']};const [title,description]=messages[displayState]||messages.disconnected;activity.innerHTML=`<div class="empty-state"><strong>${title}</strong><span>${description}</span></div>`}
- else if(!events.length){activity.innerHTML='<div class="empty-state"><strong>No activity yet</strong><span>Confirmed on-chain actions will appear here.</span></div>'}
- else{activity.innerHTML=events.map(event=>`<div class="activity-item"><span class="activity-mark">↗</span><div class="activity-copy"><strong>Invoice created for ${escapeHtml(event.name)}</strong><span>${escapeHtml(formatTimestamp(event.at))} · ${escapeHtml(event.id)}</span></div><span class="activity-amount">${usdInvoice(event)} USDC</span></div>`).join('')}
+ window.termulWalletDashboard?.renderActivity(visibleInvoices,displayState);
  $$('[data-open-invoice]').forEach(button=>button.addEventListener('click',()=>{selectedInvoice=visibleInvoices.find(invoice=>invoice.id===button.dataset.openInvoice)||null;navigate('payment')}))
 }
 function updatePayment(){
@@ -526,7 +570,7 @@ async function loadProfile(){
 }
 window.termulConnectionChanged=wallet=>{
  connectedWallet=wallet;
- window.termulCurrentWalletAddress=wallet?.address.toLowerCase()||null;
+ window.termulCurrentWalletAddress=wallet?.address?.toLowerCase()||null;
  window.arusPayApi?.clearInvoices(sharedInvoiceLink);
  window.arusPayApi?.clearPaymentAttemptCache?.();
  resetInvoiceForm();
@@ -571,7 +615,8 @@ accountDialog.addEventListener('close',()=>{
  if(!connectedWallet)($('#workspace').classList.contains('hidden')?$('#payment .brand'):$('#connect-wallet')).focus();
 });
 $$('[data-switch-network]').forEach(button=>button.addEventListener('click',async()=>{
- const status=accountDialog.open?$('#account-verification-status'):$('#wallet-verification-status');
+ const status=button.id==='switch-for-dashboard'?$('#wallet-network-feedback'):accountDialog.open?$('#account-verification-status'):$('#wallet-verification-status');
+ status.textContent='';
  try{await window.termulWallet?.switchNetwork()}catch(error){
   status.textContent=error?.code===4001?'Network switch declined.':'Could not switch networks. Try again in your wallet.';
  }
@@ -622,6 +667,7 @@ window.arusPayApi={getInvoices:()=>hasMerchantAccess()?invoices:[],getSelectedIn
 navigate(sharedInvoiceLink?'payment':'dashboard');
 </script>
 <script type="module" src="/src/arc-invoices.js"></script>
+<script type="module" src="/src/wallet-dashboard.js"></script>
 <script type="module" src="/src/wallet-auth.js"></script>
 <script type="module" src="/src/swap-page.js"></script>
 <script type="module" src="/src/swap-tabs.js"></script>

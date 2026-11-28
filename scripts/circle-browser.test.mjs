@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { extname, resolve, sep } from 'node:path';
 import { chromium } from 'playwright';
+import jsQR from 'jsqr';
 import { decodeFunctionData, encodeAbiParameters, encodeEventTopics, encodeFunctionData, encodeFunctionResult, hexToString, numberToHex, parseAbi } from 'viem';
 import { arcNetwork } from '../src/arc-network.js';
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
@@ -14,14 +15,16 @@ import { createAccountSessions } from '../server/circle/account-session.js';
 import { openAccountStore } from '../experiments/circle-wallet-poc/account-store.js';
 import { createLocalSessionVault } from '../experiments/circle-wallet-poc/session-vault.js';
 import { createLocalWeb3 } from '../experiments/circle-wallet-poc/local-web3.js';
-import { ARC_ANY_SWAP_TOKENS } from '../src/swap-quote.js';
+import { ARC_ANY_SWAP_TOKENS, SWAP_TOKENS } from '../src/swap-quote.js';
 
 const port = Number(process.env.TERMUL_CIRCLE_BROWSER_PORT ?? 5173);
 const origin = `http://localhost:${port}`;
+const fundingOnly = process.env.TERMUL_CIRCLE_BROWSER_FUNDING_ONLY === '1';
 const globalUiOnly = process.env.TERMUL_CIRCLE_BROWSER_GLOBAL_UI_ONLY === '1';
 const account = privateKeyToAccount(generatePrivateKey());
 const externalAccount = privateKeyToAccount(generatePrivateKey());
 const external = externalAccount.address;
+const alternateAccount = privateKeyToAccount(generatePrivateKey());
 const wallet = { id: '11111111-1111-4111-8111-111111111111', address: account.address, blockchain: 'ARC', accountType: 'EOA' };
 const id = '0x' + '33'.repeat(32);
 const hash = '0x' + '44'.repeat(32);
@@ -45,7 +48,7 @@ const mockSidecarGuard = {
   },
 };
 const vite = await createServer({ mode: 'circle-local', server: { port, strictPort: true },
-  plugins: globalUiOnly ? [mockSidecarGuard] : [],
+  plugins: globalUiOnly || fundingOnly ? [mockSidecarGuard] : [],
   define: { 'import.meta.env.TERMUL_LOCAL_ORIGIN': JSON.stringify(origin) } });
 let browser;
 const operations = [];
@@ -90,7 +93,7 @@ export class W3SSdk {
 }
 `;
 
-async function prepare(context, { managed = true, externalPayment = false, delayedSwap = false, allowanceReset = false, arcAnyToken = false, newCircleUser = false, otpFixture, invoiceFixture = false } = {}) {
+async function prepare(context, { managed = true, externalPayment = false, delayedSwap = false, allowanceReset = false, arcAnyToken = false, newCircleUser = false, otpFixture, invoiceFixture = false, funding } = {}) {
   let otpRequests = 0, current, review, signature, catalogReads = 0, tokenLookups = 0;
   let swapAttempt, swapReady = !delayedSwap, swapSubmissions = 0, requoted = false;
   let initializationRequests = 0, walletAvailable = !newCircleUser;
@@ -149,14 +152,35 @@ async function prepare(context, { managed = true, externalPayment = false, delay
     ...transaction(false), ...request, hash: draftHash, from: merchant, blockHash, blockNumber: block,
     input: encodeFunctionData({ abi, functionName: 'createInvoice', args: [invoiceId, BigInt(amountBase), BigInt(expiresAt)] }),
   });
-  await context.addInitScript(({ external, invoiceFixture }) => {
+  await context.addInitScript(({ external, invoiceFixture, mutable }) => {
+    let selected = external;
+    let chain = '0x13b2';
+    const listeners = new Map();
+    const emit = (event, value) => listeners.get(event)?.forEach(listener => listener(value));
+    if (mutable) {
+      window.changeFixtureWallet = (address, chainId, emitEvents = true) => {
+        if (address !== null) { selected = address; if (emitEvents) emit('accountsChanged', [address]); }
+        if (chainId !== null) { chain = chainId; if (emitEvents) emit('chainChanged', chain); }
+      };
+      window.fundingWalletRequests = [];
+    }
     const detail = {
       info: { name: 'Mock Browser Wallet', rdns: 'test.termul.wallet', uuid: '11111111-2222-4333-8333-444444444444' },
       provider: {
-        on() {}, removeListener() {},
+        on(event, listener) {
+          if (!listeners.has(event)) listeners.set(event, new Set());
+          listeners.get(event).add(listener);
+        },
+        removeListener(event, listener) { listeners.get(event)?.delete(listener); },
         async request({ method, params }) {
-          if (['eth_accounts', 'eth_requestAccounts'].includes(method)) return [external];
-          if (method === 'eth_chainId') return '0x13b2';
+          window.fundingWalletRequests?.push(method);
+          if (['eth_accounts', 'eth_requestAccounts'].includes(method)) return [selected];
+          if (method === 'eth_chainId') return chain;
+          if (mutable && method === 'wallet_switchEthereumChain') {
+            chain = params[0].chainId;
+            emit('chainChanged', chain);
+            return null;
+          }
           if (method === 'personal_sign') return window.fixtureExternalSignature(params[0]);
           if (method === 'eth_sendTransaction') {
             if (invoiceFixture && window.fixtureCancelInvoice) throw Object.assign(new Error('Approval canceled'), { code: 4001 });
@@ -169,7 +193,7 @@ async function prepare(context, { managed = true, externalPayment = false, delay
     window.addEventListener('eip6963:requestProvider', () => {
       window.dispatchEvent(new CustomEvent('eip6963:announceProvider', { detail }));
     });
-  }, { external, invoiceFixture });
+  }, { external, invoiceFixture, mutable: Boolean(funding) });
   const page = await context.newPage();
   await page.exposeFunction('fixtureExternalPayment', request => {
     if (invoiceFixture) {
@@ -190,12 +214,15 @@ async function prepare(context, { managed = true, externalPayment = false, delay
   });
   await page.exposeFunction('fixtureExternalSignature', async message => {
     web3Signatures++;
-    return externalAccount.signMessage({ message: hexToString(message) });
+    const text = hexToString(message);
+    const signer = funding && text.toLowerCase().includes(alternateAccount.address.toLowerCase()) ? alternateAccount : externalAccount;
+    return signer.signMessage({ message: text });
   });
   await context.route('**/*', async route => {
     const req = route.request();
     const url = new URL(req.url());
     if (url.origin !== origin) {
+      funding?.outbound?.push(url.href);
       const cors = { 'access-control-allow-origin': origin, 'access-control-allow-headers': 'content-type' };
       if (req.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors });
       if (arcAnyToken && url.href === tokenArtwork) return route.fulfill({ contentType: 'image/svg+xml',
@@ -234,6 +261,16 @@ async function prepare(context, { managed = true, externalPayment = false, delay
               expiresAt: BigInt(draft.expiresAt), status: 1 },
           }) } });
         }
+        const balanceOf = method === 'eth_call' && params?.[0]?.data?.startsWith('0x70a08231');
+        const balanceKind = method === 'eth_getBalance' ? 'native' : balanceOf && params[0].to.toLowerCase() === SWAP_TOKENS.EURC.address.toLowerCase() ? 'eurc' : null;
+        if (funding && balanceKind) {
+          const owner = balanceKind === 'native' ? params[0] : '0x' + params[0].data.slice(-40);
+          const result = await funding.readBalance(balanceKind, owner.toLowerCase());
+          if (result?.status) return route.fulfill({ status: result.status, headers: { ...cors, ...(result.headers ?? {}) },
+            json: { jsonrpc: '2.0', id, error: { code: -32005, message: 'Fixture RPC temporarily unavailable' } } });
+          if (result?.error) return route.fulfill({ headers: cors, json: { jsonrpc: '2.0', id, error: result.error } });
+          return route.fulfill({ headers: cors, json: { jsonrpc: '2.0', id, result: balanceKind === 'eurc' ? numberToHex(result, { size: 32 }) : numberToHex(result) } });
+        }
         const eventLog = params?.[0] === creation ? logs[0] : logs[1];
         return route.fulfill({ headers: cors, json: { jsonrpc: '2.0', id, result:
           ({ eth_chainId: '0x13b2', eth_getBalance: numberToHex(192443614790130545n),
@@ -252,7 +289,7 @@ async function prepare(context, { managed = true, externalPayment = false, delay
       return route.abort();
     }
     if (!url.pathname.startsWith(sidecar + '/')) return route.continue();
-    if (url.pathname.endsWith('/config')) return route.fulfill({ json: { appId: 'fixture', managed, arcSwap: managed, arcAnyToken } });
+    if (url.pathname.endsWith('/config')) return route.fulfill({ json: { appId: 'fixture', managed, arcSwap: managed, arcAnyToken, persistentAccounts: funding?.persistent ?? false } });
     if (url.pathname.endsWith('/sdk.js')) return route.fulfill({ contentType: 'text/javascript', body: mockSdk });
     const input = req.postDataJSON();
     const reply = (value, status = 200) => route.fulfill({ json: value, status });
@@ -270,6 +307,15 @@ async function prepare(context, { managed = true, externalPayment = false, delay
           createTxHash: creation, paymentTxHash: hash, onchainVerified: true }] : [] });
     }
     if (url.pathname.endsWith('/session')) {
+      if (funding?.persistent) {
+        funding.accountCalls.push(input.action);
+        const expiresAt = Date.now() + 86_400_000;
+        if (input.action === 'account-restore') return reply({ wallet: funding.wallet ?? wallet, expiresAt, verifiedUntil: null,
+          walletReauthRequired: true, walletReady: false, csrf: 'fixture-csrf' });
+        if (input.action === 'account-touch') return reply({ expiresAt });
+        if (input.action === 'account-read') return reply({ profile: null, invoices: [], attempts: [] });
+        return reply({ error: 'Unexpected account operation in receiving fixture' }, 403);
+      }
       const result = await vault.handle(input, await req.headerValue('cookie'), async userToken => {
         assert.equal(userToken, auth.userToken);
         return { wallet, verifiedUntil };
@@ -278,6 +324,11 @@ async function prepare(context, { managed = true, externalPayment = false, delay
         ...(result.cookie ? { headers: { 'Set-Cookie': result.cookie } } : {}) });
     }
     if (input.action === 'local-public-invoice') return reply({ invoice: null });
+    if (funding?.persistent) {
+      funding.accountCalls.push(input.action);
+      if (/^(pilot|swap|bridge|lifi)-status$/.test(input.action)) return reply({ attempt: null });
+      return reply({ error: 'Unexpected Circle API operation in receiving fixture' }, 403);
+    }
     if (input.action === 'otp') {
       otpRequests++;
       const response = await otpFixture?.(input, otpRequests);
@@ -1511,13 +1562,300 @@ async function checkWorkspaceFeedback() {
   }
 }
 
+function fundingMocks(options = {}) {
+  return {
+    outbound: [],
+    accountCalls: [],
+    readBalance: kind => kind === 'native' ? 192443614790130545n : 1234567n,
+    ...options,
+  };
+}
+
+async function fundingExternal(page) {
+  await page.locator('#connect-wallet').click();
+  await page.getByRole('button', { name: 'Mock Browser Wallet' }).click();
+  await waitSelection(page, 'external');
+  await page.locator('nav [data-nav="create"]:visible').click();
+  await page.locator('#verify-wallet').click();
+  await page.locator('#invoice-form').waitFor();
+  assert.equal(await page.locator('#preview-invoice').isVisible(), true);
+  await page.locator('nav [data-nav="dashboard"]:visible').click();
+}
+
+async function assertQrAddress(page, address) {
+  const png = await page.locator('#deposit-qr').screenshot();
+  const { pixels, width, height } = await page.evaluate(async base64 => {
+    const bitmap = await createImageBitmap(new Blob([Uint8Array.from(atob(base64), byte => byte.charCodeAt(0))], { type: 'image/png' }));
+    const { width, height } = bitmap;
+    const canvas = new OffscreenCanvas(width, height);
+    const context = canvas.getContext('2d');
+    context.drawImage(bitmap, 0, 0);
+    return { pixels: [...context.getImageData(0, 0, width, height).data], width, height };
+  }, png.toString('base64'));
+  const decoded = jsQR(new Uint8ClampedArray(pixels), width, height, { inversionAttempts: 'dontInvert' });
+  assert.equal(decoded?.data, address);
+  const quietZone = (Math.floor(width * 0.04) * width + Math.floor(width / 2)) * 4;
+  assert.deepEqual(pixels.slice(quietZone, quietZone + 4), [255, 255, 255, 255]);
+}
+
+async function readClipboard(page, expected) {
+  await page.waitForFunction(value => navigator.clipboard.readText().then(text => text === value), expected);
+}
+
+async function checkFundingLayout(width, circle) {
+  const height = width === 320 ? 520 : width === 390 ? 844 : 950;
+  const context = await browser.newContext({ viewport: { width, height }, serviceWorkers: 'block', reducedMotion: 'reduce',
+    permissions: ['clipboard-read', 'clipboard-write'] });
+  try {
+    const mocks = fundingMocks({ persistent: circle });
+    const { page, counts } = await prepare(context, { managed: false, funding: mocks });
+    page.setDefaultTimeout(10_000);
+    await page.goto(origin);
+    if (circle) {
+      await waitSelection(page, 'circle');
+      await page.reload();
+      await waitSelection(page, 'circle');
+      assert.ok(mocks.accountCalls.filter(action => action === 'account-restore').length >= 2);
+      assert.equal(await page.evaluate(() => window.termulWallet.session.isAuthenticated()), false);
+      assert.equal(await page.evaluate(() => window.termulWallet.session.walletReauthenticationRequired()), true);
+      await page.locator('nav [data-nav="create"]:visible').click();
+      await page.locator('#workspace-access').waitFor();
+      assert.equal(await page.locator('#invoice-form').isVisible(), false);
+      await page.locator('nav [data-nav="dashboard"]:visible').click();
+    } else {
+      if (width === 320) {
+        await page.locator('#connect-wallet').click();
+        await page.getByRole('button', { name: 'Continue with Email' }).click();
+        await page.locator('#circle-login-dialog').waitFor();
+        assert.equal(await page.locator('#circle-login-dialog').evaluate(element => getComputedStyle(element).backgroundColor), 'rgb(16, 21, 32)');
+        await page.locator('#circle-login-dialog').getByRole('button', { name: 'Close' }).click();
+      }
+      await fundingExternal(page);
+    }
+    const address = circle ? wallet.address : external;
+    const dashboard = page.locator('#dashboard-view');
+    await dashboard.waitFor();
+    await page.waitForFunction(() => document.querySelector('#wallet-asset-eurc').textContent === '1.234567');
+    assert.equal(await page.locator('#wallet-asset-usdc').textContent(), '0.192443614790130545');
+    assert.equal(await page.locator('#wallet-balance').textContent(), '0.192443');
+    assert.equal(await page.locator('#dashboard-address').textContent(), address);
+    assert.equal(await dashboard.getByRole('button', { name: 'Withdraw' }).isDisabled(), true);
+    assert.equal(await page.locator('.wallet-summary').evaluate(element => getComputedStyle(element).gridTemplateColumns.split(' ').length), width >= 1440 ? 2 : 1);
+    await assertPageFits(page);
+
+    const activity = page.getByRole('region', { name: 'Recent wallet activity' });
+    if (circle) {
+      await activity.getByText('Payment received', { exact: true }).waitFor();
+      assert.match(await activity.textContent(), /Confirmed.*0\.1 USDC/);
+      const links = await activity.getByRole('link', { name: 'View on Arc Explorer' }).evaluateAll(nodes => nodes.map(node => node.href));
+      assert.ok(links.includes(arcNetwork.explorerUrl + '/tx/' + hash));
+    } else await activity.getByText('No verified Termul invoice activity yet.').waitFor();
+
+    if (process.env.TERMUL_UI_SCREENSHOTS && [390, 1440].includes(width)) {
+      await page.screenshot({ path: join(process.env.TERMUL_UI_SCREENSHOTS, 'wallet-' + width + '.png') });
+    }
+
+    await page.locator('#dashboard-copy').click();
+    await readClipboard(page, address);
+    const signCount = counts().web3Signatures;
+    const start = mocks.outbound.length;
+    const deposit = page.locator('#wallet-deposit');
+    await deposit.focus();
+    await page.keyboard.press('Enter');
+    const dialog = page.locator('#deposit-dialog');
+    await dialog.getByRole('heading', { name: 'Deposit funds' }).waitFor();
+    assert.equal(await dialog.getByRole('button', { name: /Buy with fiat/ }).isDisabled(), true);
+    assert.equal(await page.locator('#deposit-qr').isVisible(), false);
+    await page.keyboard.press('Tab');
+    await page.keyboard.press('Tab');
+    assert.equal(await page.locator('#deposit-crypto').evaluate(node => node === document.activeElement && getComputedStyle(node).outlineWidth === '2px'), true);
+    await page.keyboard.press('Enter');
+    await dialog.getByRole('heading', { name: 'Transfer crypto' }).waitFor();
+    assert.equal(await page.locator('#deposit-description').textContent(), 'USDC · Arc Mainnet');
+    assert.match(await dialog.textContent(), /unsupported network may result in loss of funds/);
+    assert.match(await dialog.textContent(), /No Termul deposit fee/);
+    assert.equal(await page.locator('#deposit-address').textContent(), address);
+    await assertDialogFits(dialog);
+    await assertQrAddress(page, address);
+    if (process.env.TERMUL_UI_SCREENSHOTS && width === 390) {
+      await page.screenshot({ path: join(process.env.TERMUL_UI_SCREENSHOTS, 'deposit-mobile.png') });
+    }
+    await dialog.getByRole('button', { name: 'Copy address' }).click();
+    await readClipboard(page, address);
+    await dialog.getByRole('status').getByText('Wallet address copied.').waitFor();
+    assert.ok(mocks.outbound.slice(start).every(url => new URL(url).origin === new URL(arcNetwork.rpcUrl).origin));
+    assert.equal(counts().web3Signatures, signCount);
+    assert.equal(counts().otpRequests, 0);
+    assert.equal(counts().initializationRequests, 0);
+    assert.equal(counts().paymentSubmissions, 0);
+    assert.equal(counts().swapSubmissions, 0);
+    assert.ok(!mocks.accountCalls.some(action => /sign|verify|credentials|prepare|execute|submit|otp|initializ/.test(action)));
+    assert.equal(await page.locator('#sdkIframe').count(), 0);
+    await dialog.getByRole('button', { name: 'Back' }).click();
+    await dialog.getByRole('heading', { name: 'Deposit funds' }).waitFor();
+    assert.equal(await page.locator('#deposit-qr').evaluate(node => node.width), 0);
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'hidden' });
+    assert.equal(await deposit.evaluate(node => node === document.activeElement), true);
+
+    await page.locator('nav [data-nav="swap"]:visible').click();
+    await page.locator('#swap-form').waitFor();
+    assert.equal(await page.getByRole('tab', { name: 'Any Token' }).isVisible(), true);
+    await page.locator('.topbar [data-wallet-menu]').click();
+    await page.locator('#account-dialog').waitFor();
+    assert.equal((await page.locator('#account-address').textContent()).toLowerCase(), address.toLowerCase());
+    await page.keyboard.press('Escape');
+  } finally {
+    await context.close();
+  }
+}
+
+async function checkFundingBalanceStates() {
+  const context = await browser.newContext({ viewport: { width: 768, height: 900 }, serviceWorkers: 'block' });
+  const loading = Promise.withResolvers();
+  try {
+    let responses = { native: loading.promise, eurc: 0n };
+    const mocks = fundingMocks({ persistent: true, readBalance: kind => responses[kind] });
+    const { page } = await prepare(context, { managed: false, funding: mocks });
+    page.setDefaultTimeout(12_000);
+    await page.goto(origin);
+    await page.locator('#dashboard-view').waitFor();
+    await page.locator('#wallet-asset-usdc-state').getByText('Loading…').waitFor();
+    await page.locator('#wallet-asset-eurc-state').getByText('Zero balance').waitFor();
+    assert.equal(await page.locator('#wallet-asset-eurc').textContent(), '0');
+    loading.resolve(0n);
+    await page.locator('#wallet-asset-usdc-state').getByText('Zero balance').waitFor();
+    assert.equal(await page.locator('#wallet-balance').textContent(), '0.00');
+
+    responses = { native: { status: 429, headers: { 'Retry-After': '12' } }, eurc: { error: { code: -32000, message: 'invalid fixture read' } } };
+    await page.locator('#refresh-chain-sync').click();
+    await page.getByText('Temporarily unavailable · refresh to retry', { exact: true }).first().waitFor();
+    await page.locator('#wallet-asset-eurc-state').getByText('Could not read balance · refresh to retry').waitFor();
+    assert.equal(await page.locator('#wallet-asset-usdc').textContent(), '—');
+    assert.equal(await page.locator('#wallet-asset-eurc').textContent(), '—');
+    assert.equal(await page.locator('#wallet-deposit').isEnabled(), true);
+
+    responses = { native: 1n, eurc: 1n };
+    await page.locator('#refresh-chain-sync').click();
+    await page.getByText('0.000001', { exact: true }).waitFor();
+    assert.equal(await page.locator('#wallet-balance').textContent(), '<0.000001');
+    assert.equal(await page.locator('#wallet-asset-usdc').textContent(), '0.000000000000000001');
+  } finally {
+    loading.resolve(0n);
+    await context.close();
+  }
+}
+
+async function checkFundingWalletChanges() {
+  const context = await browser.newContext({ viewport: { width: 390, height: 740 }, serviceWorkers: 'block' });
+  const pending = Promise.withResolvers();
+  try {
+    let delayOriginal = false;
+    const mocks = fundingMocks({ readBalance: (kind, owner) => {
+      if (kind === 'eurc') return 1234567n;
+      if (owner === alternateAccount.address.toLowerCase()) return 2000000000000000000n;
+      if (!delayOriginal) return 1000000000000000000n;
+      return pending.promise;
+    } });
+    const { page } = await prepare(context, { managed: false, funding: mocks });
+    page.setDefaultTimeout(9_000);
+    await page.goto(origin);
+    await fundingExternal(page);
+    await page.getByText('No verified Termul invoice activity yet.').waitFor();
+    delayOriginal = true;
+    const originalRead = page.waitForRequest(request => request.url().startsWith(arcNetwork.rpcUrl)
+      && request.method() === 'POST' && request.postDataJSON()?.method === 'eth_getBalance'
+      && request.postDataJSON().params[0].toLowerCase() === external.toLowerCase());
+    await page.locator('#refresh-chain-sync').click();
+    await originalRead;
+    const dialog = page.locator('#deposit-dialog');
+    await page.locator('#wallet-deposit').click();
+    await page.locator('#deposit-crypto').click();
+    await page.locator('#deposit-receive').waitFor();
+
+    await page.evaluate(address => window.changeFixtureWallet(address, null), alternateAccount.address);
+    await dialog.waitFor({ state: 'hidden' });
+    await page.locator('#welcome-view').waitFor();
+    assert.equal(await page.locator('#deposit-address').textContent(), '');
+    assert.equal(await page.locator('#deposit-qr').evaluate(node => node.width), 0);
+    assert.equal(await page.locator('#dashboard-address').textContent(), '');
+    assert.equal(await page.locator('#wallet-balance').textContent(), '—');
+
+    await page.locator('nav [data-nav="create"]:visible').click();
+    await page.locator('#verify-wallet').click();
+    await page.locator('#invoice-form').waitFor();
+    await page.locator('nav [data-nav="dashboard"]:visible').click();
+    await page.waitForFunction(() => document.querySelector('#wallet-balance').textContent === '2.00');
+    pending.resolve(99000000000000000000n);
+    assert.equal(await page.locator('#dashboard-address').textContent(), alternateAccount.address);
+
+    await page.locator('#wallet-deposit').click();
+    await page.evaluate(() => window.changeFixtureWallet(null, '0x1', false));
+    await page.locator('#deposit-crypto').click();
+    await dialog.getByText('Could not confirm your Arc wallet. Check your wallet and try again.').waitFor();
+    assert.equal(await page.locator('#deposit-qr').evaluate(node => node.width), 0);
+    assert.equal(await page.locator('#wallet-balance').textContent(), '2.00');
+
+    await page.evaluate(() => window.changeFixtureWallet(null, '0x1'));
+    await dialog.waitFor({ state: 'hidden' });
+    await page.locator('#wallet-network-prompt').waitFor();
+    assert.equal(await page.evaluate(() => window.fundingWalletRequests.includes('wallet_switchEthereumChain')), false);
+    await page.locator('#switch-for-dashboard').click();
+    await page.waitForFunction(() => window.termulWallet.getSelection()?.chainId === 5042);
+    await page.locator('.topbar [data-wallet-menu]').click();
+    await page.locator('#sign-out').click();
+    await page.locator('#connect-wallet').waitFor();
+    assert.equal(await page.locator('#dashboard-view').isVisible(), false);
+    assert.equal(await page.locator('#wallet-deposit').isDisabled(), true);
+  } finally {
+    pending.resolve(0n);
+    await context.close();
+  }
+}
+
+async function checkInvalidReceivingWallet() {
+  const context = await browser.newContext({ serviceWorkers: 'block' });
+  try {
+    let attemptedBalanceReads = 0;
+    const mocks = fundingMocks({ persistent: true, wallet: { ...wallet, address: 'not-an-address' }, readBalance: () => {
+      attemptedBalanceReads++;
+      return 0n;
+    } });
+    const { page } = await prepare(context, { managed: false, funding: mocks });
+    await page.goto(origin);
+    await waitSelection(page, 'circle');
+    assert.equal(await page.locator('#wallet-deposit').isDisabled(), true);
+    assert.equal(await page.locator('#dashboard-copy').isDisabled(), true);
+    assert.equal(await page.locator('#dashboard-address').textContent(), '');
+    assert.equal(await page.locator('#wallet-balance').textContent(), '—');
+    assert.equal(await page.locator('#deposit-dialog').isVisible(), false);
+    assert.equal(attemptedBalanceReads, 0);
+  } finally {
+    await context.close();
+  }
+}
+
 try {
   await vite.listen();
   browser = await chromium.launch({ executablePath: process.env.TERMUL_CHROMIUM, headless: true,
     args: ['--disable-background-networking'] });
   const onboardingOnly = process.env.TERMUL_CIRCLE_BROWSER_ONBOARDING_ONLY === '1';
   const invoiceOnly = process.env.TERMUL_CIRCLE_BROWSER_INVOICE_ONLY === '1';
-  if (globalUiOnly) {
+  if (fundingOnly) {
+    const checks = [
+      ...[320, 390, 768, 1440].map(width => [width + 'px wallet and QR', () => checkFundingLayout(width, width >= 768)]),
+      ['independent balances, exact precision and retrieval states', checkFundingBalanceStates],
+      ['wallet change isolation, stale reads and Arc network consent', checkFundingWalletChanges],
+      ['invalid restored address cannot be displayed or used for funding', checkInvalidReceivingWallet],
+    ];
+    let failures = 0;
+    for (const [name, check] of checks) {
+      try { await check(); console.log('PASS ' + name); }
+      catch (error) { console.error('FAIL ' + name, error); failures++; }
+    }
+    console.log('Wallet funding Chromium: ' + (checks.length - failures) + ' passed, ' + failures + ' failed.');
+    if (failures) process.exitCode = 1;
+  } else if (globalUiOnly) {
     const checks = [
       ...[320, 375, 390, 768, 1024, 1440].map(width => [width + 'px workspace shell', () => checkWorkspaceShell(width)]),
       ['desktop Circle account, invoice and workspace states', () => checkWorkspaceWallet({ width: 1440, height: 960, type: 'circle', screenshot: 'desktop.png' })],
@@ -1570,7 +1908,7 @@ try {
     await checkStablecoinSwap('EURC', { width: 375, height: 812 }, { reload: true });
     console.log('Circle stablecoin Chromium PASS: both directions, desktop and mobile, review cancellation, delayed confirmation and refresh recovery.');
   }
-  if (!globalUiOnly && !invoiceOnly && !onboardingOnly && process.env.TERMUL_CIRCLE_BROWSER_ANY_TOKEN_ONLY !== '1') {
+  if (!fundingOnly && !globalUiOnly && !invoiceOnly && !onboardingOnly && process.env.TERMUL_CIRCLE_BROWSER_ANY_TOKEN_ONLY !== '1') {
     await checkCircleAllowanceReset();
     console.log('Continuous Circle swap Chromium PASS: reset, verified allowance, refresh recovery, renewed fee review and final settlement.');
   }
