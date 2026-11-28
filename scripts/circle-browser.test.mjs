@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { extname, resolve, sep } from 'node:path';
 import { chromium } from 'playwright';
-import { encodeAbiParameters, encodeEventTopics, encodeFunctionData, encodeFunctionResult, hexToString, numberToHex, parseAbi } from 'viem';
+import { decodeFunctionData, encodeAbiParameters, encodeEventTopics, encodeFunctionData, encodeFunctionResult, hexToString, numberToHex, parseAbi } from 'viem';
 import { arcNetwork } from '../src/arc-network.js';
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { createSiweMessage } from 'viem/siwe';
@@ -78,7 +78,7 @@ export class W3SSdk {
 }
 `;
 
-async function prepare(context, { managed = true, externalPayment = false, delayedSwap = false, allowanceReset = false, arcAnyToken = false, newCircleUser = false, otpFixture } = {}) {
+async function prepare(context, { managed = true, externalPayment = false, delayedSwap = false, allowanceReset = false, arcAnyToken = false, newCircleUser = false, otpFixture, invoiceFixture = false } = {}) {
   let otpRequests = 0, current, review, signature, catalogReads = 0, tokenLookups = 0;
   let swapAttempt, swapReady = !delayedSwap, swapSubmissions = 0, requoted = false;
   let initializationRequests = 0, walletAvailable = !newCircleUser;
@@ -87,6 +87,8 @@ async function prepare(context, { managed = true, externalPayment = false, delay
   let web3Signatures = 0;
   let historyReads = 0;
   let reservation, settledHash;
+  let draft, draftResult, externalInvoiceRequests = 0, circleInvoiceRequests = 0;
+  const draftHash = '0x' + 'c8'.repeat(32);
   const web3 = createLocalWeb3({ arc: { getChainId: async () => 5042, getCode: async () => undefined }, origin,
     metadata: { request: (session, input) => {
       if (input.action === 'reserve_payment_attempt') {
@@ -131,7 +133,11 @@ async function prepare(context, { managed = true, externalPayment = false, delay
   let rpcFailures = 0;
   const attempts = [];
   const vault = createLocalSessionVault();
-  await context.addInitScript(({ external }) => {
+  const invoiceTx = ({ invoiceId, amountBase, expiresAt, merchant, request = {} }) => ({
+    ...transaction(false), ...request, hash: draftHash, from: merchant, blockHash, blockNumber: block,
+    input: encodeFunctionData({ abi, functionName: 'createInvoice', args: [invoiceId, BigInt(amountBase), BigInt(expiresAt)] }),
+  });
+  await context.addInitScript(({ external, invoiceFixture }) => {
     const detail = {
       info: { name: 'Mock Browser Wallet', rdns: 'test.termul.wallet', uuid: '11111111-2222-4333-8333-444444444444' },
       provider: {
@@ -140,7 +146,10 @@ async function prepare(context, { managed = true, externalPayment = false, delay
           if (['eth_accounts', 'eth_requestAccounts'].includes(method)) return [external];
           if (method === 'eth_chainId') return '0x13b2';
           if (method === 'personal_sign') return window.fixtureExternalSignature(params[0]);
-          if (method === 'eth_sendTransaction') return window.fixtureExternalPayment(params[0]);
+          if (method === 'eth_sendTransaction') {
+            if (invoiceFixture && window.fixtureCancelInvoice) throw Object.assign(new Error('Approval canceled'), { code: 4001 });
+            return window.fixtureExternalPayment(params[0]);
+          }
           throw new Error('Unexpected injected request ' + method);
         },
       },
@@ -148,9 +157,19 @@ async function prepare(context, { managed = true, externalPayment = false, delay
     window.addEventListener('eip6963:requestProvider', () => {
       window.dispatchEvent(new CustomEvent('eip6963:announceProvider', { detail }));
     });
-  }, { external });
+  }, { external, invoiceFixture });
   const page = await context.newPage();
   await page.exposeFunction('fixtureExternalPayment', request => {
+    if (invoiceFixture) {
+      assert.equal(request.to.toLowerCase(), arcNetwork.contractAddress.toLowerCase());
+      assert.equal(BigInt(request.value), 0n);
+      const { functionName, args: [invoiceId, amountBase, expiresAt] } = decodeFunctionData({ abi, data: request.data });
+      assert.equal(functionName, 'createInvoice');
+      externalInvoiceRequests++;
+      draftResult = undefined;
+      draft = { invoiceId, amountBase, expiresAt, merchant: external, request };
+      return draftHash;
+    }
     assert.equal(externalPayment, true);
     assert.equal(request.to, arcNetwork.contractAddress);
     assert.equal(BigInt(request.value), amount);
@@ -186,12 +205,30 @@ async function prepare(context, { managed = true, externalPayment = false, delay
         if (managed && method === 'eth_getLogs' && rpcFailures++ < 4) return route.fulfill({ status: 429, headers: cors, json: {
           jsonrpc: '2.0', id, error: { code: -32005, message: 'rate limit exceeded' },
         } });
+        if (draft && params?.[0] === draftHash && method === 'eth_getTransactionByHash') {
+          return route.fulfill({ headers: cors, json: { jsonrpc: '2.0', id, result: invoiceTx(draft) } });
+        }
+        if (draft && params?.[0] === draftHash && method === 'eth_getTransactionReceipt') {
+          const log = event('InvoiceCreated', draftHash, { invoiceId: draft.invoiceId, merchant: draft.merchant },
+            ['uint256', 'uint64'], [BigInt(draft.amountBase), BigInt(draft.expiresAt)]);
+          return route.fulfill({ headers: cors, json: { jsonrpc: '2.0', id, result: draftResult ? {
+            status: draftResult === 'verified' ? '0x1' : '0x0', transactionHash: draftHash, blockHash, blockNumber: block,
+            logs: draftResult === 'verified' ? [log] : [],
+          } : null } });
+        }
+        if (draft && draftResult === 'verified' && method === 'eth_call' && params?.[0]?.data?.endsWith(draft.invoiceId.slice(2))) {
+          return route.fulfill({ headers: cors, json: { jsonrpc: '2.0', id, result: encodeFunctionResult({
+            abi, functionName: 'getInvoice', result: { merchant: draft.merchant, amount: BigInt(draft.amountBase),
+              expiresAt: BigInt(draft.expiresAt), status: 1 },
+          }) } });
+        }
         const eventLog = params?.[0] === creation ? logs[0] : logs[1];
         return route.fulfill({ headers: cors, json: { jsonrpc: '2.0', id, result:
           ({ eth_chainId: '0x13b2', eth_getBalance: numberToHex(192443614790130545n),
             eth_getBlockByNumber: { number: externalPayment && params?.[0] === 'finalized' && !finality ? numberToHex(BigInt(block) - 1n) : block,
               hash: blockHash, timestamp: '0x69000000', baseFeePerGas: numberToHex(20_000_000_000n), transactions: [] },
-            eth_maxPriorityFeePerGas: '0x1', eth_estimateGas: '0x16972', eth_getTransactionCount: '0x7',
+            eth_maxPriorityFeePerGas: '0x1', eth_gasPrice: numberToHex(20_000_000_000n),
+            eth_estimateGas: '0x16972', eth_getTransactionCount: '0x7', eth_blockNumber: draftResult ? numberToHex(BigInt(block) + 1n) : block,
             eth_getTransactionByHash: transaction(params?.[0] !== creation),
             eth_getTransactionReceipt: { status: '0x1', blockNumber: block, blockHash, transactionHash: eventLog.transactionHash, logs: [eventLog] },
             eth_call: params?.[0]?.data?.startsWith('0x70a08231') ? numberToHex(10_000_000n, { size: 32 })
@@ -299,6 +336,13 @@ async function prepare(context, { managed = true, externalPayment = false, delay
     if (action.endsWith('-execute')) {
       assert.equal(input.reviewId, review?.reviewId);
       assert.equal(input.confirmed, true);
+      if (invoiceFixture && current === 'app-creation' && review.reviewId.startsWith('form-review-')) {
+        circleInvoiceRequests++;
+        draft = { ...formReviews.at(-1), merchant: account.address };
+        draftResult = undefined;
+        review = undefined;
+        return reply({ challengeId: 'mock-tx', attempt: { status: 'challenge-pending' } });
+      }
       if (review.reviewId === 'form-review-1') {
         staleForm = true;
         review = undefined;
@@ -327,6 +371,10 @@ async function prepare(context, { managed = true, externalPayment = false, delay
     if (action.endsWith('-status')) {
       if (!current || review) return reply({ attempt: null });
       const rejected = await page.evaluate(() => window.mockCircleRejected === true);
+      if (invoiceFixture && draft && current === 'app-creation') {
+        return reply({ attempt: { kind: current, invoiceId: draft.invoiceId, walletAddress: account.address,
+          transactionHash: draftResult ? draftHash : null, status: rejected ? 'rejected' : draftResult ?? 'receipt-pending' } });
+      }
       const attempt = { invoiceId: id, phase: current === 'swap' ? 'swap' : undefined, kind: current === 'swap' ? 'arc-swap' : current,
         transactionHash: rejected ? null : hash, status: rejected ? 'rejected' : 'verified', received: '909500' };
       if (!attempts.some(a => a.kind === attempt.kind && a.status === attempt.status)) attempts.push(attempt);
@@ -335,7 +383,9 @@ async function prepare(context, { managed = true, externalPayment = false, delay
     throw new Error('Unexpected local Circle route ' + input.action);
   });
   return { page, counts: () => ({ otpRequests, web3Signatures, paymentSubmissions, swapSubmissions, catalogReads, tokenLookups, initializationRequests }), formReviews,
-    finalize: () => { finality = true; }, finalizeSwap: () => { swapReady = true; } };
+    finalize: () => { finality = true; }, finalizeSwap: () => { swapReady = true; },
+    invoiceState: () => ({ draft, externalInvoiceRequests, circleInvoiceRequests }),
+    finishInvoice: result => { draftResult = result; } };
 }
 const select = async page => page.evaluate(() => window.termulWallet.getSelection()?.type);
 async function waitSelection(page, type) {
@@ -1059,12 +1109,218 @@ async function runExistingBrowserChecks() {
   console.log('Circle mocked Chromium PASS: desktop and mobile, OTP and restore, independent wallet sessions, invoice review and rejection, Arc swap review and history, financial flags off by default.');
 }
 
+async function openInvoiceEditor(page, walletType) {
+  page.setDefaultTimeout(12_000);
+  await page.goto(origin);
+  if (walletType === 'circle') await login(page);
+  else {
+    await page.locator('#connect-wallet').click();
+    await page.getByRole('button', { name: /Mock Browser Wallet/ }).click();
+    await waitSelection(page, 'external');
+  }
+  await page.locator('[data-nav="create"]:visible').first().click();
+  await page.locator('#verify-wallet').click();
+  if (walletType === 'circle') await page.frameLocator('#sdkIframe').getByRole('button', { name: 'Approve' }).click();
+  await page.locator('#invoice-form').waitFor();
+}
+
+async function fillInvoiceDraft(page) {
+  for (const [selector, value] of Object.entries({
+    '#client-name': 'Northstar Studio', '#client-email': 'accounts@northstar.example',
+    '#due-date': '2030-09-15', '#invoice-note': 'Thank you for working with us.',
+    '.item-description': 'Product design', '.item-qty': '3', '.item-price': '125.123456',
+  })) await page.locator(selector).first().fill(value);
+  await page.locator('#add-line').click();
+  assert.equal(await page.locator('.item-description').last().evaluate(input => input === document.activeElement), true);
+  await page.locator('.item-description').last().fill('Accessibility review');
+  await page.locator('.item-qty').last().fill('2');
+  await page.locator('.item-price').last().fill('50.000001');
+  assert.equal(await page.locator('#preview-total').textContent(), '475.37037');
+}
+
+async function checkInvoiceLayout(viewport) {
+  const context = await browser.newContext({ viewport, serviceWorkers: 'block' });
+  try {
+    const { page, counts, invoiceState } = await prepare(context, { invoiceFixture: true, managed: false });
+    await openInvoiceEditor(page, 'external');
+    const submit = page.locator('#invoice-form [type="submit"]');
+    assert.equal(await page.locator('#preview-total').textContent(), '—');
+    assert.equal(await page.locator('#preview-invoice').getByText('Draft', { exact: true }).count(), 1);
+    await submit.click();
+    await page.getByText('Complete this field.').first().waitFor();
+    assert.equal(await page.locator('#client-name').getAttribute('aria-invalid'), 'true');
+    await page.locator('#client-name').fill('Northstar Studio');
+    await page.keyboard.press('Tab');
+    assert.equal(await page.locator('#client-email').evaluate(input => input === document.activeElement), true);
+    await page.locator('#client-email').fill('invalid');
+    await page.keyboard.press('Tab');
+    await page.getByText('Enter a valid email address.').waitFor();
+    await fillInvoiceDraft(page);
+    assert.equal(await page.locator('#preview-client').textContent(), 'Northstar Studio');
+    assert.equal(await page.locator('#preview-email').textContent(), 'accounts@northstar.example');
+    assert.equal(await page.locator('#preview-due').textContent(), 'Sep 15, 2030');
+    assert.equal(await page.locator('#preview-note').textContent(), 'Thank you for working with us.');
+    assert.equal(await page.locator('#preview-invoice [data-arc-name]').textContent(), 'Arc Mainnet');
+    assert.match(await page.locator('#preview-items').textContent(), /Accessibility review.*2 × 50.000001 USDC/);
+    const fits = () => page.locator('.invoice-layout').evaluate(layout => {
+      const [editor, preview] = layout.children;
+      const a = editor.getBoundingClientRect();
+      const b = preview.getBoundingClientRect();
+      return { sideBySide: b.left >= a.right, aligned: Math.abs(a.top - b.top) <= 1,
+        stacked: b.top >= a.bottom, overflow: layout.scrollWidth > layout.clientWidth || document.documentElement.scrollWidth > innerWidth };
+    });
+    const desktop = viewport.width > 980;
+    assert.deepEqual(await fits(), { sideBySide: desktop, aligned: desktop, stacked: !desktop, overflow: false });
+    if (!desktop) {
+      await page.setViewportSize({ width: 768, height: 900 });
+      assert.deepEqual(await fits(), { sideBySide: false, aligned: false, stacked: true, overflow: false });
+      await page.setViewportSize(viewport);
+    }
+    const screenshotDir = process.env.TERMUL_INVOICE_SCREENSHOTS;
+    if (screenshotDir) {
+      const height = await page.evaluate(() => {
+        document.activeElement?.blur();
+        window.scrollTo(0, 0);
+        return document.documentElement.scrollHeight;
+      });
+      // Include the shell at the edges of the full-page capture.
+      await page.setViewportSize({ width: viewport.width, height: Math.max(viewport.height, height) });
+      await page.evaluate(() => window.scrollTo(0, 0));
+      await page.screenshot({ path: join(screenshotDir, desktop ? 'invoice-desktop.png' : 'invoice-mobile.png'), fullPage: true });
+      await page.setViewportSize(viewport);
+    }
+
+    const long = 'LongDescription'.repeat(35);
+    await page.locator('.item-description').first().fill('<b>' + long + '</b>');
+    assert.match(await page.locator('#preview-items').textContent(), /<b>LongDescription/);
+    assert.equal(await page.locator('#preview-items b').count(), 0);
+    await page.locator('#client-name').fill(long);
+    await page.locator('#invoice-note').fill(long);
+    await page.locator('.item-price').first().fill('123456789123456789.123456');
+    assert.equal(await page.locator('#preview-total').textContent(), '370,370,367,370,370,467.37037');
+    assert.equal((await fits()).overflow, false);
+    await page.locator('.item-price').first().fill('0.0000001');
+    await page.locator('.item-price').first().press('Tab');
+    await page.getByText('Enter a positive USDC amount with no more than six decimal places.', { exact: true }).waitFor();
+    assert.equal(await page.locator('#preview-total').textContent(), '—');
+    await page.locator('.item-price').first().fill('125.123456');
+    await page.locator('.item-qty').first().fill('0');
+    assert.equal(await page.locator('#preview-total').textContent(), '—');
+    await page.locator('.item-qty').first().fill('3');
+    await page.getByRole('button', { name: 'Remove item 2' }).click();
+    assert.equal(await page.locator('#preview-items li').count(), 1);
+    assert.equal(await page.locator('#preview-total').textContent(), '375.370368');
+    await page.locator('#due-date').fill('2020-01-01');
+    await submit.click();
+    await page.getByText('Due date must be in the future.', { exact: true }).waitFor();
+    assert.equal(invoiceState().externalInvoiceRequests, 0);
+    assert.equal(counts().web3Signatures, 1);
+  } finally {
+    await context.close();
+  }
+}
+
+async function checkInvoiceSubmission(walletType) {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 840 }, serviceWorkers: 'block' });
+  try {
+    const fixture = await prepare(context, { invoiceFixture: true });
+    const { page, invoiceState, finishInvoice, formReviews } = fixture;
+    await openInvoiceEditor(page, walletType);
+    await fillInvoiceDraft(page);
+    const submit = page.locator('#invoice-form [type="submit"]');
+    const feedback = page.locator('#transaction-dialog');
+    const closeFeedback = () => feedback.locator('[data-transaction-done]').click();
+    const review = page.locator('#circle-review-dialog');
+    const progress = page.locator('#invoice-create-status');
+    if (walletType === 'external') await page.evaluate(() => { window.fixtureCancelInvoice = true; });
+    await submit.click();
+    if (walletType === 'circle') {
+      await review.waitFor();
+      assert.match(await review.textContent(), /Maximum network fee/);
+      await review.locator('button[value="continue"]').click();
+      await page.frameLocator('#sdkIframe').getByRole('button', { name: 'Decline' }).click();
+    }
+    await page.getByRole('heading', { name: 'Wallet request declined' }).waitFor();
+    await closeFeedback();
+    assert.equal(await progress.textContent(), 'Wallet approval canceled. Your draft is still here.');
+    assert.equal(await page.locator('#preview-total').textContent(), '475.37037');
+    assert.equal(await submit.isEnabled(), true);
+    assert.equal(invoiceState().externalInvoiceRequests, 0);
+
+    if (walletType === 'external') {
+      await page.evaluate(() => { window.fixtureCancelInvoice = false; });
+      await submit.click();
+      await page.getByRole('heading', { name: 'Transaction submitted' }).waitFor();
+      assert.equal(await progress.getAttribute('data-phase'), 'pending');
+      assert.equal(await submit.isDisabled(), true);
+      finishInvoice('reverted');
+      await page.getByRole('heading', { name: 'Transaction failed' }).waitFor();
+      await closeFeedback();
+      assert.match(await progress.textContent(), /reverted/);
+      assert.equal(await page.locator('#preview-total').textContent(), '475.37037');
+    }
+
+    await submit.click();
+    if (walletType === 'circle') await review.waitFor();
+    else await page.getByRole('heading', { name: 'Transaction submitted' }).waitFor();
+    assert.equal(await submit.isDisabled(), true);
+    await page.locator('#invoice-form').evaluate(form => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    if (walletType === 'circle') {
+      assert.equal(formReviews.length, 2);
+      await page.evaluate(() => { window.mockCircleRejected = false; });
+      await review.locator('button[value="continue"]').click();
+      await page.frameLocator('#sdkIframe').getByRole('button', { name: 'Approve' }).click();
+    }
+    const before = invoiceState();
+    assert.equal(BigInt(before.draft.amountBase), 475370370000000000000n);
+    assert.equal(BigInt(before.draft.expiresAt), await page.evaluate(() => BigInt(Math.floor(new Date('2030-09-15T23:59:59').getTime() / 1000))));
+    assert.equal(before.circleInvoiceRequests + before.externalInvoiceRequests, 2);
+    assert.equal(await feedback.getByRole('heading', { name: 'Invoice created', exact: true }).count(), 0);
+    finishInvoice('verified');
+    await feedback.getByRole('heading', { name: 'Invoice created', exact: true }).waitFor();
+    assert.equal(await feedback.locator('[data-transaction-copy]').isVisible(), true);
+    assert.equal(await page.locator('#preview-total').textContent(), '—');
+    assert.equal(invoiceState().circleInvoiceRequests + invoiceState().externalInvoiceRequests, 2);
+    await closeFeedback();
+    const copyLink = page.getByRole('button', { name: 'Copy payment link' });
+    await copyLink.waitFor();
+    await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
+    await copyLink.click();
+    const link = new URL(await page.evaluate(() => navigator.clipboard.readText()));
+    assert.equal(link.searchParams.get('chainId'), '5042');
+    assert.equal(link.searchParams.get('invoiceId'), before.draft.invoiceId);
+    assert.equal(link.searchParams.get('merchant').toLowerCase(), before.draft.merchant.toLowerCase());
+    assert.deepEqual([...link.searchParams.keys()].sort(), ['chainId', 'contract', 'invoiceId', 'merchant']);
+  } finally {
+    await context.close();
+  }
+}
+
 try {
   await vite.listen();
   browser = await chromium.launch({ executablePath: process.env.TERMUL_CHROMIUM, headless: true,
     args: ['--disable-background-networking'] });
   const onboardingOnly = process.env.TERMUL_CIRCLE_BROWSER_ONBOARDING_ONLY === '1';
-  if (onboardingOnly) {
+  const invoiceOnly = process.env.TERMUL_CIRCLE_BROWSER_INVOICE_ONLY === '1';
+  if (invoiceOnly) {
+    const checks = [
+      ['desktop split and draft form', () => checkInvoiceLayout({ width: 1440, height: 1000 })],
+      ['mobile stack and draft form', () => checkInvoiceLayout({ width: 375, height: 812 })],
+      ['Circle invoice review, cancellation and confirmation', () => checkInvoiceSubmission('circle')],
+      ['External Web3 invoice cancellation, pending, revert and confirmation', () => checkInvoiceSubmission('external')],
+    ];
+    const results = [];
+    for (const [name, check] of checks) {
+      try { await check(); console.log('PASS ' + name); results.push(true); }
+      catch (error) { console.error('FAIL ' + name, error); results.push(false); }
+    }
+    const passed = results.filter(Boolean).length;
+    console.log('Invoice Chromium: ' + passed + ' passed, ' + (results.length - passed) + ' failed.');
+    if (passed !== results.length) process.exitCode = 1;
+  } else if (onboardingOnly) {
     for (const [name, check] of [
       ['desktop email, OTP and Web3', () => checkOtpPresentation({ width: 1280, height: 800 })],
       ['mobile email, OTP and Web3', () => checkOtpPresentation({ width: 320, height: 568 })],
@@ -1088,7 +1344,7 @@ try {
     await checkStablecoinSwap('EURC', { width: 375, height: 812 }, { reload: true });
     console.log('Circle stablecoin Chromium PASS: both directions, desktop and mobile, review cancellation, delayed confirmation and refresh recovery.');
   }
-  if (!onboardingOnly && process.env.TERMUL_CIRCLE_BROWSER_ANY_TOKEN_ONLY !== '1') {
+  if (!invoiceOnly && !onboardingOnly && process.env.TERMUL_CIRCLE_BROWSER_ANY_TOKEN_ONLY !== '1') {
     await checkCircleAllowanceReset();
     console.log('Continuous Circle swap Chromium PASS: reset, verified allowance, refresh recovery, renewed fee review and final settlement.');
   }

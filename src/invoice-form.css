@@ -1,0 +1,79 @@
+#create-view {
+  --invoice-secondary: #adb8c9;
+  --invoice-border: #344154;
+  color-scheme: dark;
+}
+#create-view > .page-heading { align-items: flex-end; gap: 12px; }
+#create-view > .page-heading .btn { min-height: 44px; }
+.invoice-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.27fr) minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
+}
+.invoice-editor, .invoice-preview { min-width: 0; padding: clamp(15px, 2.25vw, 26px); }
+.invoice-section-heading { margin-bottom: 18px; }
+.invoice-section-heading h2 { margin: 0; font: 750 1.08rem/1.3 var(--display); }
+.invoice-section-heading p, .invoice-field-help { margin: 5px 0 0; color: var(--invoice-secondary); font-size: .82rem; }
+.invoice-form-fields, .invoice-fieldset, .invoice-line { min-inline-size: 0; margin: 0; padding: 0; border: 0; }
+.invoice-fieldset { margin-top: 16px; padding-bottom: 18px; border-bottom: 1px solid var(--line); }
+.invoice-fieldset:first-child { margin-top: 0; }
+.invoice-fieldset > legend { width: 100%; padding: 0; margin-bottom: 10px; font-weight: 700; }
+.invoice-field-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.invoice-field-grid > div { min-width: 0; }
+.invoice-full-field { grid-column: 1 / -1; }
+#create-view .field, .invoice-network { min-height: 44px; min-width: 0; font-size: 16px; background: var(--bg); border-color: var(--invoice-border); }
+#create-view .field { max-width: 100%; }
+#create-view .field::placeholder { color: var(--invoice-secondary); opacity: .8; }
+#create-view .field[aria-invalid="true"] { border-color: var(--red); }
+#create-view :is(button, input, textarea):focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+.invoice-field-detail { color: var(--invoice-secondary); font-weight: 400; padding-inline-start: 4px; }
+.invoice-field-error { color: var(--red); margin: 5px 0 0; font-size: .82rem; }
+.invoice-field-error[hidden], #create-view [hidden] { display: none !important; }
+.invoice-line { position: relative; border: 1px solid var(--line); border-radius: 12px; padding: 10px 13px 13px; background: var(--panel2); }
+.invoice-line + .invoice-line { margin-top: 10px; }
+.invoice-line > legend { padding: 0 4px; margin-left: -4px; font-size: .82rem; font-weight: 700; color: var(--invoice-secondary); }
+.invoice-line:has(.invoice-remove-line:not([hidden])) { padding-top: 42px; }
+#create-view .invoice-remove-line { position: absolute; inset: 0 8px auto auto; min-height: 36px; padding: 6px 9px; background: transparent; color: var(--invoice-secondary); }
+#create-view .invoice-remove-line:hover { color: var(--red); }
+.invoice-add-line { margin-top: 10px; min-height: 44px; }
+.invoice-network { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid var(--invoice-border); border-radius: 9px; font-size: .9rem; }
+.invoice-form-footer { display: grid; gap: 9px; margin-top: 15px; }
+.invoice-form-footer .btn-primary { min-height: 46px; }
+.invoice-form-footer .btn-primary:disabled { opacity: .68; cursor: default; transform: none; }
+.invoice-fee-note, .invoice-create-status { margin: 0; font-size: .82rem; color: var(--invoice-secondary); overflow-wrap: anywhere; }
+.invoice-create-status:empty { display: none; }
+.invoice-create-status[data-phase="error"] { color: var(--red); }
+.invoice-create-status[data-phase="pending"] { color: var(--amber); }
+.invoice-create-status[data-phase="confirmed"] { color: var(--green); }
+.invoice-form-footer > .invoice-field-help { margin: 0; }
+.invoice-document { min-width: 0; padding: clamp(14px, 2vw, 24px); background: var(--bg); border: 1px solid var(--invoice-border); border-radius: 14px; }
+.invoice-document-heading, .invoice-document-footer { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px 10px; }
+.invoice-document-heading .brand { font-size: 1rem; }
+.invoice-document-heading .brand-mark { width: 28px; height: 28px; }
+.invoice-draft-label { border: 1px solid var(--invoice-border); border-radius: 999px; padding: 3px 8px; font-size: .75rem; color: var(--invoice-secondary); }
+.invoice-preview-total { margin: 20px 0 14px; padding: 13px 14px; border-radius: 10px; background: var(--panel2); }
+.invoice-preview-total > span, .invoice-preview-details dt, .invoice-document-footer { color: var(--invoice-secondary); font-size: .8rem; }
+.invoice-preview-total strong { display: block; margin-top: 2px; font: 750 clamp(1.4rem, 2.7vw, 2rem)/1.25 var(--display); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.invoice-preview-currency { color: var(--cyan); font-size: .85rem; }
+.invoice-preview-details { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 13px; margin: 0; }
+.invoice-preview-details dd { margin: 3px 0 0; overflow-wrap: anywhere; }
+.invoice-preview-details dd + dd { color: var(--invoice-secondary); font-size: .82rem; }
+.invoice-preview-items, .invoice-preview-note, .invoice-document-footer { border-top: 1px solid var(--line); padding-top: 12px; margin-top: 14px; }
+.invoice-preview-items h3, .invoice-preview-note h3 { font-size: .82rem; margin: 0 0 7px; }
+.invoice-preview-items ul { list-style: none; margin: 0; padding: 0; }
+.invoice-preview-items li { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 8px; padding: 7px 0; overflow-wrap: anywhere; }
+.invoice-preview-items li + li { border-top: 1px solid var(--line); }
+.invoice-preview-items li strong { text-align: end; font-variant-numeric: tabular-nums; }
+.invoice-preview-items li small { display: block; color: var(--invoice-secondary); }
+.invoice-preview-note p { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.invoice-document-footer strong { color: var(--text); }
+@media (max-width: 980px) {
+  .invoice-layout { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 440px) {
+  .invoice-field-grid, .invoice-preview-details { grid-template-columns: minmax(0, 1fr); }
+}
+@media (prefers-reduced-motion: reduce) {
+  #create-view :is(button, input, textarea) { transition: none; }
+}

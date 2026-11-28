@@ -5,7 +5,6 @@ import {
   formatUnits,
   getAddress,
   http,
-  parseUnits,
   numberToHex,
 } from 'viem';
 import { assertWalletProvider, sameWallet } from './wallet-provider.js';
@@ -27,6 +26,7 @@ import {
   reconcileInvoiceCreationAttempt,
   submitInvoiceCreationOnce,
 } from './invoice-creation.js';
+import { createInvoiceForm, MAX_UINT256 } from './invoice-form.js';
 import { metadataApi } from './metadata-api.js';
 import { arcNetwork, validatePaymentLinkNetwork, verifyInvoiceDeployment } from './arc-network.js';
 import { transactionDialogFor } from './transaction-dialog.js';
@@ -36,7 +36,6 @@ const { chain, name: networkName, rpcUrl: ARC_RPC, contractAddress: CONTRACT_ADD
   deploymentBlock: CONTRACT_START_BLOCK, explorerUrl: EXPLORER } = arcNetwork;
 const CHAIN_ID = chain?.id;
 const LOG_BLOCK_RANGE = 9999n;
-const MAX_UINT256 = (1n << 256n) - 1n;
 const MAX_FORMATTED_TIMESTAMP = 253402300799n;
 const STATUS = { none: 0, open: 1, paid: 2, cancelled: 3 };
 const uncertainPaymentAttempts = new Map();
@@ -122,6 +121,8 @@ const invoiceAbi = [
 const publicClient = chain && createPublicClient({ chain, transport: http(ARC_RPC, { retryCount: 0, timeout: 10_000 }) });
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => [...document.querySelectorAll(selector)];
+const invoiceForm = createInvoiceForm($('#invoice-form'));
+window.termulInvoiceForm = invoiceForm;
 const shortAddress = (address) => `${address.slice(0, 6)}…${address.slice(-4)}`;
 const shortId = (id) => `${id.slice(0, 10)}…${id.slice(-8)}`;
 
@@ -144,16 +145,6 @@ function formatUsdc(baseUnits) {
   const significantFraction = fraction.replace(/0+$/, '');
   const shownFraction = significantFraction.padEnd(2, '0');
   return `${groupedWhole}.${shownFraction}`;
-}
-
-function parseUsdc(value) {
-  const normalized = String(value ?? '').trim();
-  if (!/^\d+(?:\.\d{1,6})?$/.test(normalized)) {
-    throw new Error('Enter a positive USDC amount with no more than six decimal places.');
-  }
-  const amount = parseUnits(normalized, 18);
-  if (amount <= 0n || amount > MAX_UINT256) throw new Error('Invoice amount is outside the contract range.');
-  return amount;
 }
 
 function randomInvoiceId() {
@@ -185,7 +176,7 @@ function transactionFeedback(type, amount, invoiceId, origin, scope) {
   return transactionDialog.begin({
     network: transactionNetwork, type, amount: `${formatUnits(BigInt(amount), 18)} USDC`,
     detail: `Invoice ${shortId(invoiceId)}`, origin, scope, assets: ['USDC'],
-    successTitle: type === 'Invoice payment' ? 'Payment successful' : undefined,
+    successTitle: type === 'Invoice payment' ? 'Payment successful' : 'Invoice created',
   });
 }
 
@@ -765,37 +756,10 @@ async function estimateFee(functionName, args, account, value = 0n) {
   return { parameters, fee };
 }
 
-function amountFromForm() {
-  let total = 0n;
-  const descriptions = [];
-  for (const row of $$('.line-item')) {
-    const quantityText = row.querySelector('.item-qty').value;
-    if (!/^\d+$/.test(quantityText) || BigInt(quantityText) < 1n) throw new Error('Quantity must be a positive whole number.');
-    const quantity = BigInt(quantityText);
-    const price = parseUsdc(row.querySelector('.item-price').value);
-    total += price * quantity;
-    const description = row.querySelector('.item-description').value.trim();
-    if (description) descriptions.push(description);
-  }
-  if (total > MAX_UINT256) throw new Error('Invoice total exceeds the contract range.');
-  return { total, description: descriptions.join(', ') };
-}
-
-function expirationFromForm() {
-  const dueValue = $('#due-date').value;
-  if (!dueValue) throw new Error('Choose an invoice due date.');
-  const due = new Date(`${dueValue}T23:59:59`);
-  const seconds = Math.floor(due.getTime() / 1000);
-  if (!Number.isFinite(seconds) || seconds <= Math.floor(Date.now() / 1000)) {
-    throw new Error('Due date must be in the future.');
-  }
-  return BigInt(seconds);
-}
-
 function formInvoiceMetadata() {
   const name = $('#client-name').value.trim();
   const email = $('#client-email').value.trim();
-  const { total, description } = amountFromForm();
+  const { total, description } = invoiceForm.amount();
   return {
     name,
     email,
@@ -822,34 +786,20 @@ async function createOnchainInvoice() {
     window.arusPayApi?.navigate('create');
     return;
   }
-  const form = $('#invoice-form');
-  const submit = form.querySelector('[type="submit"]');
+  const submit = $('#invoice-form [type="submit"]');
   const started = await runInvoiceCreationIfIdle(async () => {
-    if (!form.reportValidity()) return;
-    submit.disabled = true;
-    const originalSubmit = submit.innerHTML;
-    const setStatus = (message) => {
-      let status = $('#invoice-create-status');
-      if (!status) {
-        status = document.createElement('p');
-        status.id = 'invoice-create-status';
-        status.className = 'hint hidden';
-        status.setAttribute('role', 'status');
-        status.setAttribute('aria-live', 'polite');
-        status.style.textAlign = 'center';
-        submit.after(status);
-      }
-      status.textContent = message;
-      status.classList.toggle('hidden', !message);
-    };
-    const updateStatus = (message) => {
-      submit.textContent = message ? `Checking ${networkName}…` : originalSubmit;
-      setStatus(message);
+    invoiceForm.setStatus();
+    if (!invoiceForm.validate()) return;
+    invoiceForm.setBusy('Preparing invoice…');
+    const setStatus = (message, phase = 'error') => invoiceForm.setStatus(phase, message);
+    const showPending = (message) => {
+      invoiceForm.setBusy('Checking transaction…');
+      setStatus(message, 'pending');
     };
     let feedback;
     try {
       const metadata = formInvoiceMetadata();
-      const expiresAt = expirationFromForm();
+      const expiresAt = invoiceForm.expiry();
       const invoiceId = randomInvoiceId();
       feedback = transactionFeedback('Invoice creation', metadata.amountBase, invoiceId, submit);
       const wallet = await getWallet();
@@ -866,7 +816,8 @@ async function createOnchainInvoice() {
         abi: invoiceAbi,
       };
       const fee = wallet.selection.type === 'circle' ? null : await estimateFee('createInvoice', [invoiceId, expected.amount, expiresAt], account);
-      updateStatus('Waiting for wallet approval. Termul will submit this invoice only once.');
+      invoiceForm.setBusy('Waiting for approval…');
+      setStatus('Review invoice creation in your wallet.', 'approval');
 
       const reconcile = async (attempt = {}) => {
         if (isCircleInvoiceFeeReviewError(attempt.error) || isInvoiceReadError(attempt.error)) return { status: 'failed', transactionHash: null };
@@ -895,9 +846,13 @@ async function createOnchainInvoice() {
       const attempt = await submitInvoiceCreationOnce({
         submit: () => sendInvoiceTransaction(wallet, 'createInvoice', [invoiceId, expected.amount, expiresAt], 0n, fee, {
           approve: () => feedback.update('approval', { message: `Review invoice creation in your wallet. Estimated fee: ${formatUsdc(fee.fee)} USDC.` }),
+          submitted: hash => {
+            if (hash) showPending('Transaction submitted. Waiting for confirmation on Arc Mainnet.');
+          },
         }),
         waitForReceipt: (hash) => {
-          feedback.update('submitted');
+          feedback.update('submitted', { referenceHash: hash });
+          showPending('Transaction submitted. Waiting for confirmation on Arc Mainnet.');
           return publicClient.waitForTransactionReceipt({ hash, timeout: 45000, pollingInterval: 1500 });
         },
         reconcile,
@@ -906,7 +861,7 @@ async function createOnchainInvoice() {
       let outcome = attempt.result;
       if (!['created', 'reverted', 'failed', 'unmatched'].includes(outcome.status)) {
         feedback.update('pending');
-        updateStatus('The wallet returned an ambiguous result. Checking the exact signed transaction and invoice event; do not retry or approve again.');
+        showPending('Checking the original transaction. Wait for its result before trying again.');
         showToast('The wallet response does not prove failure. Termul is checking this exact invoice transaction; no second transaction will be sent.');
         outcome = await pollInvoiceCreationReconciliation({
           initialResult: outcome,
@@ -919,7 +874,7 @@ async function createOnchainInvoice() {
           }),
           onUpdate: (result) => {
             if (!['created', 'reverted', 'failed', 'unmatched'].includes(result.status)) {
-              updateStatus(`Still checking the same transaction on ${networkName}. Do not retry or approve again.`);
+              showPending(`Still checking the original transaction on ${networkName}.`);
             }
           },
         });
@@ -938,14 +893,7 @@ async function createOnchainInvoice() {
           explorerUrl: `${EXPLORER}/tx/${hash}`,
           onchainVerified: true,
         };
-        form.reset();
-        $$('.line-item').slice(1).forEach((line) => line.remove());
-        const first = $$('.line-item')[0];
-        first.querySelector('.item-qty').value = '1';
-        first.querySelector('.item-description').value = '';
-        first.querySelector('.item-price').value = '';
-        window.updatePreview?.();
-        setStatus('');
+        invoiceForm.reset();
         window.arusPayApi?.addInvoice(record);
         let metadataSaved = true;
         let metadataSaveError = '';
@@ -980,29 +928,28 @@ async function createOnchainInvoice() {
           return;
         }
         feedback.update(attempt.error?.code === 4001 ? 'rejected' : 'failed', { title: invoiceReadIssue(attempt.error), message: attempt.error?.shortMessage || attempt.error?.message });
-        setStatus('No invoice transaction was confirmed. You may review the form and decide what to do next.');
+        setStatus(attempt.error?.code === 4001
+          ? 'Wallet approval canceled. Your draft is still here.'
+          : 'Invoice creation ended without confirmation. Review your draft before trying again.');
         showToast(attempt.error?.shortMessage || attempt.error?.message || 'Invoice creation was not submitted.');
       } else if (outcome.status === 'unmatched') {
         feedback.update('pending', { message: 'The receipt could not be matched to this invoice. Check your wallet and invoice dashboard before trying again.' });
         creationRequiresReview = true;
-        setStatus('The transaction could not be matched to this exact invoice. No payment link was created.');
+        setStatus('Check the original transaction in your wallet and invoice dashboard before trying again.', 'pending');
         showToast('The receipt did not match this invoice ID, merchant, amount, and expiry. No invoice link was created.');
       } else {
         feedback.update('pending');
         creationRequiresReview = true;
         const review = outcome.transactionHash || attempt.transactionHash;
-        setStatus(`The exact transaction is still unverified. Check the invoice dashboard and wallet history before trying again.${review ? ' Transaction hash to review: ' + review : ''}`);
+        setStatus(`Confirmation is still pending. Check your wallet and invoice dashboard before trying again.${review ? ' Transaction: ' + review : ''}`, 'pending');
         showToast('The outcome is still uncertain. No second transaction was sent and no invoice was marked successful.');
       }
     } catch (error) {
       feedback?.update(error?.code === 4001 ? 'rejected' : 'failed', { title: invoiceReadIssue(error), message: error?.shortMessage || error?.message });
-      setStatus('Invoice creation did not complete. No success is recorded without an exact successful receipt and InvoiceCreated event.');
+      setStatus(error?.code === 4001 ? 'Wallet approval canceled. Your draft is still here.' : error?.shortMessage || error?.message || 'Invoice creation did not complete.');
       showToast(error?.shortMessage || error?.message || 'Invoice creation failed. No success is recorded without a confirmed receipt.');
     } finally {
-      if (submit?.isConnected) {
-        submit.disabled = creationRequiresReview;
-        submit.innerHTML = originalSubmit;
-      }
+      if (submit?.isConnected) invoiceForm.setBusy('', creationRequiresReview);
     }
   });
   if (!started.started) showToast('Invoice creation is already in progress. No second transaction was sent.');
@@ -1637,6 +1584,7 @@ window.arusPayCircleAttemptChanged = async attempt => {
     }
     await renderPayment(attempt);
   } else {
+    if (creationRequiresReview && !arcNetwork.error) invoiceForm.releaseRecovery();
     creationRequiresReview = false;
     window.arusPayRefreshSync?.();
   }
