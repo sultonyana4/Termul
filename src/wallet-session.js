@@ -1,3 +1,4 @@
+import { requestWithdrawal } from './withdrawal-request.js';
 import { requestOnrampSession } from './onramp-request.js';
 import { stringToHex } from 'viem';
 import { parseSiweMessage } from 'viem/siwe';
@@ -157,6 +158,13 @@ export function createWalletSession({ getWallet, getProvider, url, origin, fetch
 
   return {
     authenticate, restore, invalidate, isAuthenticated: () => Boolean(snapshot()),
+    async withdrawal(expected, input) {
+      const auth = snapshot();
+      if (circleSign || origin() !== expectedOrigin || !sameWallet(auth?.wallet, expected)) throw new Error('Verify the selected Arc wallet.');
+      const result = await requestWithdrawal(input, { Authorization: 'Bearer ' + auth.token }, fetchRequest);
+      if (snapshot() !== auth) throw new Error('The selected wallet changed.');
+      return result;
+    },
     async createOnrampSession(expected, launch, signal) {
       const auth = snapshot();
       if (circleSign || arcNetwork.error || origin() !== expectedOrigin || !sameWallet(auth?.wallet, expected)) {

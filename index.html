@@ -10,6 +10,7 @@
 <link rel="stylesheet" href="/src/public-dashboard.css">
 <link rel="stylesheet" href="/src/invoice-form.css">
 <link rel="stylesheet" href="/src/wallet-dashboard.css">
+<link rel="stylesheet" href="/src/withdrawal.css">
 <style>
 .chart-card{min-height:265px}.chart-area{height:132px;position:relative;margin:16px 0 7px;padding:0 4px}.chart-grid{position:absolute;inset:0 0 18px;display:flex;flex-direction:column;justify-content:space-between}.chart-grid i{height:1px;background:rgba(176,194,221,.07)}.chart-svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}.chart-months{position:absolute;bottom:0;left:0;right:0;display:flex;justify-content:space-between;color:#617086;font-size:9px}.chart-legend{display:flex;gap:15px;align-items:center;color:var(--muted);font-size:10px;margin-top:9px}.legend-dot{width:7px;height:7px;display:inline-block;border-radius:50%;background:var(--cyan);margin-right:5px}.legend-dot.violet{background:var(--violet)}.activity-panel{margin-top:16px}.activity-list{display:grid}.activity-item{display:flex;align-items:center;gap:10px;padding:12px 0;border-bottom:1px solid rgba(176,194,221,.07)}.activity-item:last-child{border-bottom:0}.activity-mark{width:29px;height:29px;border-radius:9px;background:rgba(101,228,208,.09);color:var(--cyan);display:grid;place-items:center}.activity-mark svg{width:14px;height:14px}.activity-copy{min-width:0;flex:1;overflow-wrap:anywhere}.activity-copy strong{font-size:13px;display:block;font-weight:600}.activity-copy span{font-size:12px;color:var(--muted)}.activity-amount{font-size:12px;font-weight:700;color:#d9e1ec}
 /* Create invoice */
@@ -156,6 +157,28 @@
   </div>
  </div>
  <p id="deposit-feedback" class="hint" role="status"></p>
+</dialog>
+<dialog id="withdrawal-dialog" class="app-dialog" aria-labelledby="withdrawal-title">
+ <header class="account-header"><h2 id="withdrawal-title" tabindex="-1">Withdraw USDC</h2><form method="dialog"><button class="btn btn-quiet btn-sm">Close</button></form></header>
+ <form id="withdrawal-draft">
+  <p class="hint">USDC · Arc Mainnet</p>
+  <label class="label" for="withdrawal-destination">Destination type</label><select class="field" id="withdrawal-destination"><option value="wallet">External wallet</option><option value="exchange">Centralized exchange</option></select>
+  <div id="withdrawal-exchange-fields" hidden><label class="label" for="withdrawal-exchange">Exchange</label><select class="field" id="withdrawal-exchange"><option>Binance</option><option>OKX</option><option>Bybit</option><option>Kraken</option><option>Other exchange</option></select>
+   <p class="hint">Get the USDC deposit address for Arc Mainnet from your exchange account. Verify current deposits and minimum amounts before withdrawing.</p></div>
+  <label class="label" for="withdrawal-recipient">Recipient address</label><input id="withdrawal-recipient" class="field mono" required autocomplete="off" spellcheck="false">
+  <label class="label" for="withdrawal-amount">Amount in USDC</label><div class="withdrawal-row"><input id="withdrawal-amount" class="field" required inputmode="decimal" autocomplete="off"><button class="btn btn-quiet" type="button" id="withdrawal-max">MAX</button></div>
+  <p id="withdrawal-balance" class="hint"></p>
+  <p id="withdrawal-estimate" class="hint">Network fee and total are calculated for review.</p>
+  <p class="hint">Termul fee 0.00 USDC</p>
+  <label class="withdrawal-check"><input type="checkbox" id="withdrawal-network" required> I verified this recipient accepts USDC on Arc Mainnet.</label>
+  <button class="btn btn-primary btn-full" type="submit">Review withdrawal</button>
+ </form>
+ <section id="withdrawal-review" hidden>
+  <dl id="withdrawal-review-details"></dl>
+  <p class="deposit-warning">Blockchain transfers are irreversible once confirmed. Check the full address and network before authorizing.</p>
+  <div class="withdrawal-row"><button class="btn btn-quiet" type="button" id="withdrawal-edit">Edit details</button><button class="btn btn-primary" type="button" id="withdrawal-send">Authorize withdrawal</button></div>
+ </section>
+ <p id="withdrawal-status" role="status" aria-live="polite"></p>
 </dialog>
 <dialog id="transaction-dialog" class="app-dialog" aria-labelledby="transaction-title" aria-describedby="transaction-message">
  <div class="dialog-content">
@@ -357,8 +380,8 @@
   <div class="wallet-primary-value" aria-describedby="wallet-balance-state"><span id="wallet-balance">—</span><span>USDC</span></div>
   <div class="wallet-balance-details"><p id="wallet-balance-state" role="status">Connect a wallet to read its balance.</p><button class="table-link" id="refresh-chain-sync" type="button">Refresh</button></div>
   <div class="wallet-identity"><div><span class="label">Wallet address</span><code id="dashboard-address" class="wallet-address mono"></code></div><button class="btn btn-quiet btn-sm" id="dashboard-copy" type="button" disabled>Copy address</button></div>
-  <div class="wallet-funding"><button class="btn btn-primary" id="wallet-deposit" type="button" disabled>Deposit</button><button class="btn btn-quiet" type="button" disabled aria-describedby="withdraw-note">Withdraw</button></div>
-  <p class="hint" id="withdraw-note">Withdrawals are coming later.</p>
+  <div class="wallet-funding"><button class="btn btn-primary" id="wallet-deposit" type="button" disabled>Deposit</button><button class="btn btn-quiet" type="button" id="wallet-withdraw" disabled>Withdraw</button></div>
+  <p class="hint" id="withdraw-note" role="status"></p>
   <p class="hint" id="wallet-address-feedback" role="status"></p>
  </section>
  <section class="panel wallet-assets" aria-labelledby="wallet-assets-title">
@@ -372,6 +395,10 @@
 <section class="panel wallet-activity" aria-labelledby="wallet-activity-title">
  <div class="panel-head"><div><h2 id="wallet-activity-title">Recent wallet activity</h2><p>Verified Termul invoice activity on <span data-arc-name>Arc Mainnet</span>.</p></div></div>
  <div class="panel-body activity-list" id="activity-list"></div>
+</section>
+<section class="panel wallet-activity" id="withdrawal-history" aria-labelledby="withdrawal-history-title" hidden>
+ <div class="panel-head"><div><h2 id="withdrawal-history-title">Withdrawals</h2><p>USDC on Arc Mainnet</p></div><button class="btn btn-quiet btn-sm" id="withdrawal-refresh" type="button">Check status</button></div>
+ <div class="panel-body"><p id="withdrawal-history-status" role="status"></p><div id="withdrawal-history-list"></div></div>
 </section>
 <div class="page-heading wallet-invoice-heading"><div><h2>Invoice overview</h2><p>Your invoices and payment activity.</p></div><div class="heading-actions"><button class="btn btn-primary" data-nav="create"><svg class="icon" viewBox="0 0 24 24" fill="none"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg> Create invoice</button></div></div>
 <div class="metric-grid">
@@ -490,6 +517,7 @@ function navigate(target){
  $('#create-view').classList.toggle('hidden',target!=='create'||gated);
  $('#wallet-network-prompt').classList.toggle('hidden',connectedWallet?.type!=='external'||connectedWallet.chainId===5042);
  window.termulWalletDashboard?.sync(target==='dashboard'&&authorized);
+ window.termulWithdrawals?.sync(target==='dashboard'&&authorized);
  $('#swap-view').classList.toggle('hidden',target!=='swap');
  if(changed)document.scrollingElement?.scrollTo?.(0,0);
  window.termulSwapTabsChanged?.(target==='swap');
@@ -687,6 +715,7 @@ navigate(sharedInvoiceLink?'payment':'dashboard');
 <script type="module" src="/src/arc-invoices.js"></script>
 <script type="module" src="/src/wallet-dashboard.js"></script>
 <script type="module" src="/src/wallet-auth.js"></script>
+<script type="module" src="/src/withdrawal-ui.js"></script>
 <script type="module" src="/src/swap-page.js"></script>
 <script type="module" src="/src/swap-tabs.js"></script>
 </body>

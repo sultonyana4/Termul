@@ -22,7 +22,7 @@ export function createCircleStore({ url, serviceKey, fetcher = fetch, now = Date
 
   const rpc = (name, body) => request('rpc/' + name, { method: 'POST', body });
   const filters = values => Object.fromEntries(Object.entries(values ?? {}).map(([field, value]) =>
-    [field, value === null ? 'is.null' : 'eq.' + value]));
+    [field, value === null ? 'is.null' : field === 'details->>phase' && value?.operator === 'neq' ? 'neq.' + value.value : 'eq.' + value]));
   const walletDb = {
     rpc,
     read: (table, values, select, limit, order) => request(table, {
@@ -32,7 +32,7 @@ export function createCircleStore({ url, serviceKey, fetcher = fetch, now = Date
       method: 'POST', body, query: conflict ? { on_conflict: conflict } : undefined,
       prefer: resolution && 'resolution=' + resolution,
     }),
-    update: (table, values, body) => request(table, { method: 'PATCH', query: filters(values), body }),
+    update: (table, values, body, returning = false) => request(table, { method: 'PATCH', query: filters(values), body, returning }),
   };
   function routeStore(workflow) {
     return {

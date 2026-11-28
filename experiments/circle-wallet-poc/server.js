@@ -20,6 +20,8 @@ import { openArcIndex } from './arc-index.js';
 import { createLocalWeb3 } from './local-web3.js';
 import { describeArcReadFailure, arcReadFailure } from '../../src/arc-read.js';
 import { createOperations, emailPattern, LocalError, uuidPattern } from './operations.js';
+import { createWithdrawalApi, withdrawalIdentity } from '../../server/withdrawals/api.js';
+import { openWithdrawalStore } from '../../server/withdrawals/local-store.js';
 import { createCircleAnyTokenQuoteFetcher } from './circle-any-token-quotes.js';
 
 const port = 4173;
@@ -89,6 +91,16 @@ const onramp = createOnrampSessions({
   rate: createLocalOnrampRate(),
 });
 
+const withdrawalsEnabled = localEnabled && ready && process.env.TERMUL_WITHDRAWALS === 'enabled';
+const withdrawals = createWithdrawalApi({
+  origin: localOrigin, arc: arcRpc, enabled: withdrawalsEnabled, rate: createLocalOnrampRate(),
+  ...(withdrawalsEnabled && {
+    store: openWithdrawalStore(fileURLToPath(new URL('./.env.withdrawals.sqlite', import.meta.url))),
+    circle: initiateUserControlledWalletsClient({ apiKey }),
+  }),
+  authorize: request => withdrawalIdentity(request, { accounts, external: web3?.onrampIdentity }),
+});
+
 const files = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/style.css', ['style.css', 'text/css; charset=utf-8']],
@@ -137,6 +149,14 @@ const server = createServer(async (request, response) => {
     if (request.method === 'GET' && path === '/termul-config') {
       return json(response, 200, { appId: localOperations ? appId : null, managed: Boolean(localOperations && appEnabled),
         arcSwap: Boolean(localOperations && swapEnabled), arcAnyToken: Boolean(localOperations && anyTokenEnabled), persistentAccounts: Boolean(accounts) });
+    }
+    if (path === '/termul-withdrawals') {
+      const input = request.method === 'POST' ? { body: JSON.stringify(await readInput(request)) } : {};
+      const result = await withdrawals(new Request(localOrigin + '/__termul_circle/withdrawals', {
+        method: request.method, headers: Object.entries(request.headers).filter(([name]) => name !== 'content-length'), ...input,
+      }));
+      response.writeHead(result.status, Object.fromEntries(result.headers));
+      return response.end(await result.text());
     }
     if (path === '/termul-onramp') {
       const body = request.method === 'POST' ? { body: Readable.toWeb(request), duplex: 'half' } : {};

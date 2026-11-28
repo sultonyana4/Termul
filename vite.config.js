@@ -53,6 +53,7 @@ export default defineConfig(({ mode, command }) => {
   const circleRoutes = { '/__termul_circle/api': '/termul-api', '/__termul_circle/config': '/termul-config',
     '/__termul_circle/session': '/termul-session', '/__termul_circle/sdk.js': '/circle-sdk.js',
     '/__termul_circle/web3': '/termul-web3', '/__termul_circle/history': '/termul-history',
+    '/__termul_circle/withdrawals': '/termul-withdrawals',
     '/__termul_circle/onramp-mock': '/termul-onramp-mock', '/__termul_circle/onramp': '/termul-onramp' };
   const browserFixture = mode === 'browser-fixture';
   if (command === 'build' && !['production', 'browser-fixture'].includes(mode)) {

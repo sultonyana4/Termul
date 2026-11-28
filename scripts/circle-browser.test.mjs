@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { extname, resolve, sep } from 'node:path';
 import { chromium } from 'playwright';
 import jsQR from 'jsqr';
-import { decodeFunctionData, encodeAbiParameters, encodeEventTopics, encodeFunctionData, encodeFunctionResult, hexToString, numberToHex, parseAbi } from 'viem';
+import { erc20Abi, decodeFunctionData, encodeAbiParameters, encodeEventTopics, encodeFunctionData, encodeFunctionResult, hexToString, numberToHex, parseAbi } from 'viem';
 import { arcNetwork } from '../src/arc-network.js';
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { createSiweMessage } from 'viem/siwe';
@@ -15,12 +15,17 @@ import { createAccountSessions } from '../server/circle/account-session.js';
 import { openAccountStore } from '../experiments/circle-wallet-poc/account-store.js';
 import { createLocalSessionVault } from '../experiments/circle-wallet-poc/session-vault.js';
 import { authorizeOnramp, createOnrampSessions, onrampConfig } from '../server/onramp/session.js';
+import { createWithdrawalApi } from '../server/withdrawals/api.js';
+import { openWithdrawalStore } from '../server/withdrawals/local-store.js';
+import { transferData, usdc as withdrawalToken } from '../server/withdrawals/arc.js';
 import { createLocalWeb3 } from '../experiments/circle-wallet-poc/local-web3.js';
 import { ARC_ANY_SWAP_TOKENS, SWAP_TOKENS } from '../src/swap-quote.js';
 
 const port = Number(process.env.TERMUL_CIRCLE_BROWSER_PORT ?? 5173);
 const origin = `http://localhost:${port}`;
 const onrampOnly = process.env.TERMUL_CIRCLE_BROWSER_ONRAMP_ONLY === '1';
+const withdrawalOnly = process.env.TERMUL_CIRCLE_BROWSER_WITHDRAWAL_ONLY === '1';
+const withdrawalManual = process.env.TERMUL_WITHDRAWALS_MANUAL;
 const fundingOnly = process.env.TERMUL_CIRCLE_BROWSER_FUNDING_ONLY === '1';
 const globalUiOnly = process.env.TERMUL_CIRCLE_BROWSER_GLOBAL_UI_ONLY === '1';
 const account = privateKeyToAccount(generatePrivateKey());
@@ -50,7 +55,7 @@ const mockSidecarGuard = {
   },
 };
 const vite = await createServer({ mode: 'circle-local', server: { port, strictPort: true },
-  plugins: globalUiOnly || fundingOnly || onrampOnly ? [mockSidecarGuard] : [],
+  plugins: globalUiOnly || fundingOnly || onrampOnly || withdrawalOnly ? [mockSidecarGuard] : [],
   define: { 'import.meta.env.TERMUL_LOCAL_ORIGIN': JSON.stringify(origin) } });
 let browser;
 const operations = [];
@@ -95,7 +100,7 @@ export class W3SSdk {
 }
 `;
 
-async function prepare(context, { managed = true, externalPayment = false, delayedSwap = false, allowanceReset = false, arcAnyToken = false, newCircleUser = false, otpFixture, invoiceFixture = false, funding, onrampFixture } = {}) {
+async function prepare(context, { managed = true, externalPayment = false, delayedSwap = false, allowanceReset = false, arcAnyToken = false, newCircleUser = false, otpFixture, invoiceFixture = false, funding, onrampFixture, withdrawalFixture } = {}) {
   let otpRequests = 0, current, review, signature, catalogReads = 0, tokenLookups = 0;
   let swapAttempt, swapReady = !delayedSwap, swapSubmissions = 0, requoted = false;
   let initializationRequests = 0, walletAvailable = !newCircleUser;
@@ -198,6 +203,7 @@ async function prepare(context, { managed = true, externalPayment = false, delay
   }, { external, invoiceFixture, mutable: Boolean(funding) });
   const page = await context.newPage();
   await page.exposeFunction('fixtureExternalPayment', request => {
+    if (withdrawalFixture) return withdrawalFixture.send(request);
     if (invoiceFixture) {
       assert.equal(request.to.toLowerCase(), arcNetwork.contractAddress.toLowerCase());
       assert.equal(BigInt(request.value), 0n);
@@ -323,6 +329,13 @@ async function prepare(context, { managed = true, externalPayment = false, delay
       }));
       return route.fulfill({ status: result.status, headers: Object.fromEntries(result.headers), body: await result.text() });
     }
+    if (url.pathname === sidecar + '/withdrawals') {
+      if (!withdrawalFixture) return route.fulfill({ json: { enabled: false } });
+      const result = await withdrawalFixture.handle(new Request(req.url(), {
+        method: req.method(), headers: await req.allHeaders(), ...(req.method() === 'POST' && { body: req.postData() }),
+      }), (await req.headerValue('authorization')) ?? '');
+      return route.fulfill({ status: result.status, headers: Object.fromEntries(result.headers), body: await result.text() });
+    }
     if (url.pathname.endsWith('/config')) return route.fulfill({ json: { appId: 'fixture', managed, arcSwap: managed, arcAnyToken, persistentAccounts: funding?.persistent ?? false } });
     if (url.pathname.endsWith('/sdk.js')) return route.fulfill({ contentType: 'text/javascript', body: mockSdk });
     const input = req.postDataJSON();
@@ -344,8 +357,12 @@ async function prepare(context, { managed = true, externalPayment = false, delay
       if (funding?.persistent) {
         funding.accountCalls.push(input.action);
         const expiresAt = Date.now() + 86_400_000;
-        if (input.action === 'account-restore') return reply({ wallet: funding.wallet ?? wallet, expiresAt, verifiedUntil: null,
-          walletReauthRequired: true, walletReady: false, csrf: 'fixture-csrf' });
+        if (input.action === 'account-restore') return reply({ wallet: funding.wallet ?? wallet, expiresAt,
+          verifiedUntil: withdrawalFixture ? expiresAt : null,
+          walletReauthRequired: !withdrawalFixture, walletReady: Boolean(withdrawalFixture), csrf: 'fixture-csrf' });
+        if (withdrawalFixture && input.action === 'account-credentials') return reply({
+          auth, expiresAt, verifiedUntil: expiresAt, walletReady: true, walletReauthRequired: false,
+        });
         if (input.action === 'account-touch') return reply({ expiresAt });
         if (input.action === 'account-read') return reply({ profile: null, invoices: [], attempts: [] });
         return reply({ error: 'Unexpected account operation in receiving fixture' }, 403);
@@ -2047,13 +2064,176 @@ async function checkOnrampDisabledCrypto() {
   }
 }
 
+async function checkWithdrawalBrowser(isCircle, width) {
+  const context = await browser.newContext({ viewport: { width, height: 840 }, serviceWorkers: 'block' });
+  const store = openWithdrawalStore(':memory:');
+  try {
+    let submitted, circleChallenge, statusChecks = 0, settleEnabled = false, didSettle = false, balanceReads = 0, web3Prompts = 0;
+    const recipient = '0x' + 'ab'.repeat(20);
+    const txHash = '0x' + 'ac'.repeat(32);
+    const blockHash = '0x' + 'ad'.repeat(32);
+    const circleChallengeId = '11111111-1111-4111-8111-111111111123';
+    const selectedAddress = isCircle ? wallet.address : external;
+    const amountBase = 100001n;
+    let page;
+    const arc = {
+      getChainId: async () => 5042, getBalance: async () => 10n ** 18n, readContract: async () => 1_000_000n,
+      getGasPrice: async () => 20_000_000_000n, estimateMaxPriorityFeePerGas: async () => 1_000_000n,
+      call: async () => ({ data: '0x01' }), estimateGas: async () => 50_000n, getTransactionCount: async () => 8,
+      getTransaction: async () => submitted,
+      getTransactionReceipt: async () => {
+        if (++statusChecks < 2 || (!withdrawalManual && !settleEnabled)) return null;
+        didSettle = true;
+        return { transactionHash: txHash, from: selectedAddress, to: withdrawalToken, blockHash, blockNumber: 1n,
+          status: 'success', gasUsed: 44_000n, effectiveGasPrice: 20_000_000_000n, logs: [{
+            address: withdrawalToken, transactionHash: txHash,
+            data: encodeAbiParameters([{ type: 'uint256' }], [amountBase]),
+            topics: encodeEventTopics({ abi: erc20Abi, eventName: 'Transfer', args: { from: selectedAddress, to: recipient } }),
+          }] };
+      },
+      getBlock: async () => ({ number: 1n, hash: blockHash }),
+    };
+    const raw = (data, nonce) => ({ hash: txHash, from: selectedAddress, to: withdrawalToken, input: data, nonce,
+      value: 0n, chainId: 5042, blockHash, blockNumber: 1n });
+    const service = createWithdrawalApi({
+      origin, store, arc, enabled: true, rate: () => true,
+      authorize: request => async () => {
+        assert.ok(isCircle ? request.headers.get('X-Termul-CSRF') === 'fixture-csrf' : /^Bearer /.test(request.headers.get('Authorization')));
+        return { type: isCircle ? 'circle' : 'external', owner: 'fixture', binding: 'approved-session',
+          sender: selectedAddress, walletId: wallet.id, userToken: 'fixture-credential' };
+      },
+      circle: {
+        estimateContractExecutionFee: async () => ({ data: { medium: { gasLimit: '50000', maxFee: '20', priorityFee: '0.001' } } }),
+        async createUserTransactionContractExecutionChallenge(input) {
+          assert.equal(input.contractAddress, withdrawalToken);
+          circleChallenge = input;
+          return { data: { challengeId: circleChallengeId } };
+        },
+        async listTransactions() {
+          if (!circleChallenge || !await page.evaluate(() => window.mockCircleApproved === true)) return { data: { transactions: [] } };
+          submitted = raw(circleChallenge.callData, 8);
+          return { data: { transactions: [{ id: circleChallengeId, walletId: wallet.id, refId: circleChallenge.refId,
+            blockchain: 'ARC', operation: 'CONTRACT_EXECUTION', txHash }] } };
+        },
+        async getUserChallenge() { return { data: { challenge: { id: circleChallengeId, status: 'PENDING' } } }; },
+      },
+    });
+    ({ page } = await prepare(context, {
+      managed: false,
+      funding: fundingMocks({ persistent: isCircle, readBalance: kind => {
+        if (kind === 'eurc') return 0n;
+        balanceReads++;
+        return didSettle ? 899_119_000_000_000_000n : 10n ** 18n;
+      } }),
+      onrampFixture: { posts: [] },
+      withdrawalFixture: {
+        handle: service,
+        async send(tx) {
+          web3Prompts++;
+          assert.equal(tx.to, withdrawalToken);
+          assert.equal(tx.data, transferData({ recipient, amountBase }));
+          assert.equal(tx.nonce, '0x8');
+          // A local fixture, with a visible explicit approval button in interactive mode.
+          const authorized = await page.evaluate(() => {
+            return new Promise(resolve => {
+              const confirmation = document.createElement('dialog');
+              const approve = document.createElement('button');
+              approve.textContent = 'Approve simulated Web3 withdrawal';
+              approve.onclick = () => { confirmation.close(); confirmation.remove(); resolve(true); };
+              confirmation.addEventListener('cancel', () => { confirmation.remove(); resolve(false); });
+              confirmation.append(approve);
+              document.body.append(confirmation);
+              confirmation.showModal();
+            });
+          });
+          if (!authorized) throw new Error('Mock authorization dismissed.');
+          submitted = raw(tx.data, 8);
+          return txHash;
+        },
+      },
+    }));
+    page.setDefaultTimeout(12_000);
+    await page.goto(origin);
+    if (isCircle) await waitSelection(page, 'circle');
+    else await fundingExternal(page);
+    const withdraw = page.getByRole('button', { name: 'Withdraw', exact: true });
+    await withdraw.click();
+    const dialog = page.locator('#withdrawal-dialog');
+    await dialog.locator('#withdrawal-destination').selectOption('exchange');
+    await dialog.locator('#withdrawal-exchange').selectOption('Kraken');
+    await dialog.locator('#withdrawal-recipient').fill(recipient);
+    await dialog.locator('#withdrawal-amount').fill('0.100001');
+    await dialog.locator('#withdrawal-network').check();
+    if (withdrawalManual) { await page.pause(); return; }
+    await dialog.getByRole('button', { name: 'Review withdrawal' }).click();
+    await dialog.getByText('Maximum network fee').waitFor();
+    assert.match(await dialog.textContent(), /Kraken.*0\.100001 USDC.*0\.00 USDC/s);
+    await assertDialogFits(dialog);
+    await assertPageFits(page);
+    assert.equal(web3Prompts, 0);
+    assert.equal(circleChallenge, undefined);
+    await dialog.getByRole('button', { name: 'Edit details' }).click();
+    assert.equal(await dialog.getByRole('button', { name: 'Authorize withdrawal' }).isVisible(), false);
+    await dialog.getByRole('button', { name: 'Review withdrawal' }).click();
+    const before = balanceReads;
+    await dialog.getByRole('button', { name: 'Authorize withdrawal' }).click();
+    if (isCircle) await page.frameLocator('#sdkIframe').getByRole('button', { name: 'Approve' }).click();
+    else await page.getByRole('button', { name: 'Approve simulated Web3 withdrawal' }).click();
+    const history = page.locator('#withdrawal-history');
+    await history.getByText('0.100001 USDC · Pending confirmation').waitFor();
+    await page.reload();
+    if (!isCircle) {
+      try { await history.waitFor({ timeout: 4000 }); }
+      catch {
+        if (!await select(page)) await fundingExternal(page);
+        else {
+          await page.locator('nav [data-nav="create"]:visible').click();
+          if (!await page.locator('#invoice-form').isVisible()) await page.locator('#verify-wallet').click();
+          await page.locator('#invoice-form').waitFor();
+          await page.locator('nav [data-nav="dashboard"]:visible').click();
+        }
+      }
+    }
+    await history.getByText('0.100001 USDC · Pending confirmation').waitFor();
+    settleEnabled = true;
+    await history.getByRole('button', { name: 'Check status' }).click();
+    await history.getByText('0.100001 USDC · Confirmed on Arc').waitFor();
+    assert.equal(await history.getByRole('link', { name: txHash }).getAttribute('href'), arcNetwork.explorerUrl + '/tx/' + txHash);
+    await page.waitForFunction(() => document.querySelector('#wallet-asset-usdc').textContent === '0.899119');
+    assert.ok(balanceReads > before);
+    assert.equal(isCircle ? circleChallenge.callData : web3Prompts, isCircle ? transferData({ recipient, amountBase }) : 1);
+    await page.getByRole('button', { name: 'Deposit', exact: true }).click();
+    await page.getByText('Buy USDC using supported payment methods.').waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Buy with fiat' }).isEnabled(), true);
+    await page.getByRole('button', { name: /Transfer crypto/ }).click();
+    await page.locator('#deposit-qr').waitFor();
+    await assertQrAddress(page, selectedAddress);
+  } finally {
+    await context.close();
+    store.close();
+  }
+}
+
 try {
   await vite.listen();
-  browser = await chromium.launch({ executablePath: process.env.TERMUL_CHROMIUM, headless: true,
+  browser = await chromium.launch({ executablePath: process.env.TERMUL_CHROMIUM, headless: !withdrawalManual,
     args: ['--disable-background-networking'] });
   const onboardingOnly = process.env.TERMUL_CIRCLE_BROWSER_ONBOARDING_ONLY === '1';
   const invoiceOnly = process.env.TERMUL_CIRCLE_BROWSER_INVOICE_ONLY === '1';
-  if (onrampOnly) {
+  if (withdrawalOnly) {
+    if (withdrawalManual) {
+      if (!['circle', 'web3'].includes(withdrawalManual)) throw new Error('Use TERMUL_WITHDRAWALS_MANUAL=circle or web3.');
+      await checkWithdrawalBrowser(withdrawalManual === 'circle', withdrawalManual === 'circle' ? 1280 : 390);
+    } else {
+      let failures = 0;
+      for (const [circle, width] of [[true, 1440], [false, 390]]) {
+        try { await checkWithdrawalBrowser(circle, width); console.log('PASS withdrawal at ' + width + 'px'); }
+        catch (error) { failures++; console.error('FAIL withdrawal at ' + width + 'px', error); }
+      }
+      console.log('Withdrawal Chromium: ' + (2 - failures) + ' passed, ' + failures + ' failed.');
+      if (failures) process.exitCode = 1;
+    }
+  } else if (onrampOnly) {
     const checks = [
       ['320px External Web3 confirmation, iframe and verified balance refresh', () => checkOnrampLifecycle(320, false)],
       ['1440px restored Circle account, iframe and verified balance refresh', () => checkOnrampLifecycle(1440, true)],
@@ -2135,7 +2315,7 @@ try {
     await checkStablecoinSwap('EURC', { width: 375, height: 812 }, { reload: true });
     console.log('Circle stablecoin Chromium PASS: both directions, desktop and mobile, review cancellation, delayed confirmation and refresh recovery.');
   }
-  if (!onrampOnly && !fundingOnly && !globalUiOnly && !invoiceOnly && !onboardingOnly && process.env.TERMUL_CIRCLE_BROWSER_ANY_TOKEN_ONLY !== '1') {
+  if (!withdrawalOnly && !onrampOnly && !fundingOnly && !globalUiOnly && !invoiceOnly && !onboardingOnly && process.env.TERMUL_CIRCLE_BROWSER_ANY_TOKEN_ONLY !== '1') {
     await checkCircleAllowanceReset();
     console.log('Continuous Circle swap Chromium PASS: reset, verified allowance, refresh recovery, renewed fee review and final settlement.');
   }

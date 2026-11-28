@@ -1,0 +1,11 @@
+#withdrawal-dialog { --dialog-width: 500px; }
+#withdrawal-draft > .label, #withdrawal-exchange-fields > .label { margin-top: 12px; }
+.withdrawal-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.withdrawal-row .field { flex: 1 1 100px; min-width: 0; }
+.withdrawal-check { display: flex; gap: 8px; align-items: center; min-height: 44px; margin: 10px 0; }
+#withdrawal-review-details { display: grid; grid-template-columns: minmax(76px, .7fr) minmax(0, 1.5fr); gap: 9px; }
+#withdrawal-review-details dt { color: var(--muted); }
+#withdrawal-review-details dd { margin: 0; overflow-wrap: anywhere; }
+#withdrawal-history-list article + article { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 12px; }
+#withdrawal-history-list p { margin: 5px 0; overflow-wrap: anywhere; }
+#withdrawal-history-status:empty, #withdrawal-status:empty, #withdraw-note:empty { display: none; }

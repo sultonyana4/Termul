@@ -1,3 +1,4 @@
+import { requestWithdrawal } from './withdrawal-request.js';
 import { requestOnrampSession } from './onramp-request.js';
 import { formatUnits, isAddressEqual, recoverMessageAddress } from 'viem';
 import { circleLifiNetworks } from './circle-lifi-routes.js';
@@ -807,6 +808,24 @@ Calldata hash ${review.calldataHash}` :
       authenticate, invalidate, isAuthenticated: ownsSession,
       hasAccountAccess: () => persistent ? activeAccount() : ownsSession(),
       walletReauthenticationRequired: () => persistent && account?.walletReauthRequired === true,
+      async withdrawal(expected, input, active = () => true) {
+        const check = () => {
+          if (!persistent || !activeAccount() || !account.csrf || selection !== expected || !active()) {
+            throw new Error('The selected wallet changed. Check withdrawal history.');
+          }
+        };
+        check();
+        if (input.action === 'begin') await authenticate({ fresh: true });
+        if (['max', 'review'].includes(input.action)) await ensureCredentials();
+        check();
+        const result = await requestWithdrawal(input, { 'X-Termul-CSRF': account.csrf });
+        check();
+        if (input.action === 'begin' && result.challengeId) {
+          try { await approve(result.challengeId, true); } catch { /* Reconcile the existing challenge. */ }
+          check();
+        }
+        return result;
+      },
       async createOnrampSession(expected, launch, signal) {
         const snapshot = selection;
         if (!persistent || !activeAccount() || !account.csrf || snapshot !== expected) {
