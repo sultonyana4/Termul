@@ -1,6 +1,6 @@
-import { encodeFunctionData, erc20Abi, formatUnits, numberToHex } from 'viem';
+import { formatUnits, numberToHex } from 'viem';
 import { arcNetwork } from './arc-network.js';
-import { SWAP_TOKENS } from './swap-quote.js';
+import { withdrawalCall, withdrawalScale } from './withdrawal-fee.js';
 import { assertWalletProvider, sameWallet } from './wallet-provider.js';
 import { withdrawalEndpoint } from './withdrawal-request.js';
 
@@ -17,7 +17,8 @@ const historyStatus = byId('withdrawal-history-status');
 const recordsNode = byId('withdrawal-history-list');
 const historyRefresh = byId('withdrawal-refresh');
 const available = fetch(withdrawalEndpoint, { cache: 'no-store', redirect: 'error' })
-  .then(async response => response.ok && (await response.json()).enabled === true).catch(() => false);
+  .then(async response => response.ok ? await response.json() : {}).catch(() => ({}));
+let routerFeeRequested = false;
 let selected, review, generation = 0, submitting = false, checking = false;
 const announced = new Set();
 const active = phase => ['awaiting', 'uncertain', 'pending'].includes(phase);
@@ -34,16 +35,23 @@ function clearReview() {
   draft.hidden = false;
   reviewPanel.hidden = true;
   status.textContent = '';
+  const routerConfirmation = byId('withdrawal-router-confirmation');
+  const showRouterConfirmation = routerFeeRequested && value('destination') === 'exchange';
+  routerConfirmation.hidden = !showRouterConfirmation;
+  byId('withdrawal-router-deposit').required = showRouterConfirmation;
   byId('withdrawal-estimate').textContent = 'Network fee and total are calculated for review.';
 }
 
 function renderReview(record) {
   const pairs = [
     ['Sending wallet', record.sender], ['Destination', record.destination === 'exchange' ? record.exchange : 'External wallet'],
-    ['Recipient', record.recipient], ['Network', 'Arc Mainnet'], ['Asset', 'USDC'], ['Amount', usdc(record.amountBase, 6)],
+    ['Recipient', record.recipient], ['Network', 'Arc Mainnet'], ['Asset', 'USDC'],
+    [record.feeBps ? 'Gross amount' : 'Amount', usdc(record.amountBase, 6)],
+    ...(record.feeBps ? [['Recipient receives', usdc(record.netAmountBase, 6)]] : []),
     ['Estimated network fee', usdc(record.estimatedFee, 18)], ['Maximum network fee', usdc(record.fee, 18)],
-    ['Termul fee', '0.00 USDC'], ['Estimated total', usdc(BigInt(record.amountBase) * 10n ** 12n + BigInt(record.estimatedFee), 18)],
-    ['Maximum total', usdc(BigInt(record.amountBase) * 10n ** 12n + BigInt(record.fee), 18)],
+    ['Termul fee', record.feeBps ? usdc(record.termulFeeBase, 6) + (record.termulFeeBase === '0' ? ' (rounded down)' : ' (0.1%)') : '0.00 USDC'],
+    ['Estimated total debit', usdc(BigInt(record.amountBase) * withdrawalScale + BigInt(record.estimatedFee), 18)],
+    ['Maximum total debit', usdc(BigInt(record.amountBase) * withdrawalScale + BigInt(record.fee), 18)],
   ];
   byId('withdrawal-review-details').replaceChildren(...pairs.flatMap(([key, content]) => {
     const term = document.createElement('dt');
@@ -64,6 +72,8 @@ function drawHistory(rows, wallet) {
     heading.textContent = usdc(record.amountBase, 6) + ' · ' + labels[record.phase];
     article.append(heading);
     for (const text of [record.destination === 'exchange' ? record.exchange : 'External wallet', record.recipient,
+      record.feeBps ? 'Recipient receives ' + usdc(record.netAmountBase, 6) +
+        ' · Termul fee ' + usdc(record.termulFeeBase, 6) : '',
       new Date(record.createdAt).toLocaleString('en-US'), record.actualFee ? 'Actual network fee ' + usdc(record.actualFee, 18) : '']) {
       if (!text) continue;
       const p = document.createElement('p');
@@ -145,7 +155,9 @@ async function quote(action) {
   const revision = generation;
   const input = { action, recipient: value('recipient').trim(), amount: value('amount'), destination: value('destination'),
     exchange: value('destination') === 'exchange' ? value('exchange') : '', chainId: 5042, asset: 'USDC',
-    ...(action === 'review' && { confirmedNetwork: byId('withdrawal-network').checked }) };
+    ...(action === 'review' && { confirmedNetwork: byId('withdrawal-network').checked,
+      ...(routerFeeRequested && value('destination') === 'exchange' &&
+        { confirmedRouterDeposit: byId('withdrawal-router-deposit').checked }) }) };
   maximum.disabled = true;
   draft.querySelector('[type="submit"]').disabled = true;
   status.textContent = 'Checking Arc balance and network fees…';
@@ -153,9 +165,12 @@ async function quote(action) {
     const result = await api(wallet, input);
     if (!current(wallet) || generation !== revision || !dialog.open) return;
     if (action === 'max') {
+      byId('withdrawal-router-deposit').checked = false;
       byId('withdrawal-amount').value = formatUnits(BigInt(result.quote.amountBase), 6);
-      byId('withdrawal-estimate').textContent = 'Estimated network fee ' + usdc(result.quote.estimatedFee, 18) +
-        ' · estimated total ' + usdc(BigInt(result.quote.amountBase) * 10n ** 12n + BigInt(result.quote.estimatedFee), 18);
+      const { amountBase, estimatedFee, feeBps, termulFeeBase, netAmountBase } = result.quote;
+      byId('withdrawal-estimate').textContent = 'Estimated network fee ' + usdc(estimatedFee, 18) +
+        ' · estimated total debit ' + usdc(BigInt(amountBase) * withdrawalScale + BigInt(estimatedFee), 18) +
+        (feeBps ? ' · Termul fee ' + usdc(termulFeeBase, 6) + ' · recipient receives ' + usdc(netAmountBase, 6) : '');
     } else {
       review = result.record;
       renderReview(review);
@@ -203,10 +218,15 @@ async function authorizeWithdrawal() {
     if (provider) {
       await assertWalletProvider(provider, wallet.address);
       if (!stillCurrent()) return;
-      const tx = { from: wallet.address, to: SWAP_TOKENS.USDC.address, value: '0x0', chainId: numberToHex(5042),
+      const call = withdrawalCall(terms);
+      const execution = withdrawalCall(record);
+      if (execution.to !== call.to || execution.value !== call.value || execution.data !== call.data ||
+          record.id !== terms.id || record.gas !== terms.gas || record.price !== terms.price || record.tip !== terms.tip) {
+        throw new Error('The withdrawal terms changed. Check withdrawal history.');
+      }
+      const tx = { from: wallet.address, to: call.to, value: numberToHex(call.value), chainId: numberToHex(5042),
         nonce: numberToHex(record.nonce), gas: numberToHex(BigInt(record.gas)),
-        maxFeePerGas: numberToHex(BigInt(record.price)), maxPriorityFeePerGas: numberToHex(BigInt(record.tip)),
-        data: encodeFunctionData({ abi: erc20Abi, functionName: 'transfer', args: [record.recipient, BigInt(record.amountBase)] }) };
+        maxFeePerGas: numberToHex(BigInt(record.price)), maxPriorityFeePerGas: numberToHex(BigInt(record.tip)), data: call.data };
       await sendWithWeb3(provider, tx, wallet, record.id);
     }
     if (dialog.open) dialog.close();
@@ -233,7 +253,10 @@ button.addEventListener('click', () => {
   dialog.showModal();
   byId('withdrawal-title').focus();
 });
-draft.addEventListener('input', () => {
+draft.addEventListener('input', event => {
+  if (['withdrawal-destination', 'withdrawal-exchange', 'withdrawal-recipient', 'withdrawal-amount'].includes(event.target.id)) {
+    byId('withdrawal-router-deposit').checked = false;
+  }
   clearReview();
   byId('withdrawal-exchange-fields').hidden = value('destination') !== 'exchange';
 });
@@ -256,8 +279,10 @@ window.termulWithdrawals = {
     recordsNode.replaceChildren();
     byId('withdraw-note').textContent = '';
     if (!wallet || wallet.chainId !== 5042) return;
-    void available.then(enabled => {
+    void available.then(({ enabled, routerFeeRequested: configured }) => {
       if (!current(wallet)) return;
+      routerFeeRequested = configured === true;
+      byId('withdrawal-amount-label').textContent = routerFeeRequested ? 'Gross amount in USDC' : 'Amount in USDC';
       if (!enabled) { byId('withdraw-note').textContent = 'Withdrawals are unavailable.'; return; }
       historyPanel.hidden = false;
       historyStatus.textContent = 'Loading withdrawals…';

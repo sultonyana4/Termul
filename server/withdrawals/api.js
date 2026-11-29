@@ -3,7 +3,9 @@ import { formatUnits, getAddress } from 'viem';
 import { TERMUL_MAINNET as network } from '../../supabase/functions/_shared/termul-mainnet.js';
 import { lookupPilotTransaction } from '../../experiments/circle-wallet-poc/pilot-reconciliation.js';
 import { normalizeMediumQuote } from '../../experiments/circle-wallet-poc/managed-preflight.js';
-import { isHash, reject, scale, transferData, usdc, verifyWithdrawal, withdrawalQuote, withdrawalTerms } from './arc.js';
+import { isHash, reject, scale, verifyWithdrawal, withdrawalPolicy, withdrawalQuote, withdrawalTerms } from './arc.js';
+
+import { withdrawalCall } from '../../src/withdrawal-fee.js';
 
 const uuid = value => typeof value === 'string' && /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i.test(value);
 const terminal = new Set(['confirmed', 'failed', 'cancelled']);
@@ -11,16 +13,16 @@ const hash = value => createHash('sha256').update(value).digest('hex');
 const reply = (status, fields) => Response.json(fields, { status, headers: { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' } });
 const fields = {
   max: ['chainId', 'asset', 'recipient', 'destination', 'exchange', 'amount'],
-  review: ['chainId', 'asset', 'recipient', 'destination', 'exchange', 'amount', 'confirmedNetwork'],
+  review: ['chainId', 'asset', 'recipient', 'destination', 'exchange', 'amount', 'confirmedNetwork', 'confirmedRouterDeposit'],
   begin: ['id', 'confirmed'],
   history: [],
   status: ['id'],
   report: ['id', 'transactionHash', 'declined'],
 };
 function publicRecord({ id, sender, recipient, destination, exchange, phase, createdAt, expiresAt, nonce,
-  amountBase, estimatedFee, fee, gas, tip, price, hash, actualFee }) {
+  amountBase, estimatedFee, fee, gas, tip, price, hash, actualFee, router, feeBps = 0, termulFeeBase = '0', netAmountBase = amountBase }) {
   return { id, sender, recipient, destination, exchange, phase, createdAt, expiresAt, nonce, amountBase,
-    estimatedFee, fee, gas, tip, price, hash, actualFee };
+    estimatedFee, fee, gas, tip, price, hash, actualFee, router, feeBps, termulFeeBase, netAmountBase };
 }
 
 export function withdrawalIdentity(request, { accounts, external }) {
@@ -42,12 +44,13 @@ export function withdrawalIdentity(request, { accounts, external }) {
   };
 }
 
-export function createWithdrawalApi({ origin, arc, circle, store, authorize, rate, enabled, now = Date.now }) {
+export function createWithdrawalApi({ origin, arc, circle, store, authorize, rate, enabled, feeEnv, now = Date.now }) {
   function quoteFor(wallet, terms, useMax = false) {
-    return withdrawalQuote(arc, wallet.sender, terms, useMax, wallet.type === 'circle' ? async data => {
+    return withdrawalQuote(arc, wallet.sender, terms, useMax, wallet.type === 'circle' ? async call => {
       if (!wallet.userToken) throw reject(401, 'Verify the Circle wallet to estimate this withdrawal.');
       const quote = normalizeMediumQuote((await circle.estimateContractExecutionFee({
-        userToken: wallet.userToken, source: { walletId: wallet.walletId }, contractAddress: usdc, callData: data,
+        userToken: wallet.userToken, source: { walletId: wallet.walletId }, contractAddress: call.to, callData: call.data,
+        ...(call.value && { amount: formatUnits(call.value, 18) }),
       })).data);
       if (!quote.meetsArcFeeFloor) throw reject(503, 'Circle returned an unusable network fee estimate.');
       return { gas: BigInt(quote.gasUnits), price: BigInt(quote.maxFeeWeiPerGas), tip: BigInt(quote.priorityFeeWeiPerGas) };
@@ -61,7 +64,7 @@ export function createWithdrawalApi({ origin, arc, circle, store, authorize, rat
     let closedChallenge = false;
     if (!transactionHash && wallet.type === 'circle' && wallet.userToken && circle) {
       const match = await lookupPilotTransaction(circle, {
-        walletId: wallet.walletId, walletAddress: record.sender, idempotencyKey: record.id, target: usdc,
+        walletId: wallet.walletId, walletAddress: record.sender, idempotencyKey: record.id, target: withdrawalCall(record).to,
       }, wallet.userToken);
       if (match) {
         if (isHash(match.txHash)) transactionHash = match.txHash;
@@ -85,7 +88,8 @@ export function createWithdrawalApi({ origin, arc, circle, store, authorize, rat
   }
 
   return async request => {
-    if (request.method === 'GET') return reply(200, { enabled: Boolean(enabled) });
+    if (request.method === 'GET') return reply(200, { enabled: Boolean(enabled),
+      routerFeeRequested: Boolean(enabled && feeEnv?.TERMUL_WITHDRAWAL_FEE === 'enabled') });
     if (!enabled || request.method !== 'POST' || !store) return reply(503, { error: 'Withdrawals are unavailable.' });
     if (request.headers.get('Origin') !== origin || new URL(request.url).origin !== origin) return reply(403, { error: 'Origin rejected.' });
     try {
@@ -108,7 +112,11 @@ export function createWithdrawalApi({ origin, arc, circle, store, authorize, rat
       if (action === 'review' || action === 'max') {
         if (action === 'review' && input.confirmedNetwork !== true) throw reject(400, 'Confirm the recipient supports USDC on Arc Mainnet.');
         const terms = withdrawalTerms(input, wallet.sender, action === 'max');
-        const quote = await quoteFor(wallet, terms, action === 'max');
+        const policy = await withdrawalPolicy(arc, feeEnv);
+        if (policy.router && input.destination === 'exchange' && action === 'review' && input.confirmedRouterDeposit !== true) {
+          throw reject(400, 'Confirm your exchange accepts contract-originated Arc USDC deposits.');
+        }
+        const quote = await quoteFor(wallet, { ...terms, ...policy }, action === 'max');
         if (action === 'max') return reply(200, { quote });
         const record = { ...quote, id: randomUUID(), sender: wallet.sender, owner: wallet.owner, binding: wallet.binding,
           phase: 'review', createdAt: new Date(now()).toISOString(), expiresAt: now() + 90_000, version: 0 };
@@ -136,6 +144,10 @@ export function createWithdrawalApi({ origin, arc, circle, store, authorize, rat
       if (input.confirmed !== true || record.phase !== 'review' || record.binding !== wallet.binding || record.expiresAt <= now()) {
         throw reject(409, 'Review the withdrawal again before authorizing.');
       }
+      const policy = await withdrawalPolicy(arc, feeEnv);
+      if (policy.feeBps !== (record.feeBps ?? 0) || policy.router !== record.router) {
+        throw reject(409, 'The withdrawal fee policy changed. Review the withdrawal again.');
+      }
       const fresh = await quoteFor(wallet, record);
       if (BigInt(fresh.gas) > BigInt(record.gas) || BigInt(fresh.price) > BigInt(record.price) ||
           BigInt(fresh.tip) > BigInt(record.tip) || BigInt(fresh.balance) < BigInt(record.fee) + BigInt(record.amountBase) * scale) {
@@ -152,9 +164,11 @@ export function createWithdrawalApi({ origin, arc, circle, store, authorize, rat
       record = reserved;
       if (wallet.type === 'external') return reply(200, { record: publicRecord(record) });
       let challengeId;
+      const call = withdrawalCall(record);
       try {
         const { data } = await circle.createUserTransactionContractExecutionChallenge({
-          userToken: current.userToken, walletId: current.walletId, contractAddress: usdc, callData: transferData(record),
+          userToken: current.userToken, walletId: current.walletId, contractAddress: call.to, callData: call.data,
+          ...(call.value && { amount: formatUnits(call.value, 18) }),
           idempotencyKey: record.id, refId: record.id,
           fee: { type: 'absolute', config: { gasLimit: record.gas, maxFee: formatUnits(BigInt(record.price), 9),
             priorityFee: formatUnits(BigInt(record.tip), 9) } },

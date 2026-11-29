@@ -166,11 +166,12 @@
   <div id="withdrawal-exchange-fields" hidden><label class="label" for="withdrawal-exchange">Exchange</label><select class="field" id="withdrawal-exchange"><option>Binance</option><option>OKX</option><option>Bybit</option><option>Kraken</option><option>Other exchange</option></select>
    <p class="hint">Get the USDC deposit address for Arc Mainnet from your exchange account. Verify current deposits and minimum amounts before withdrawing.</p></div>
   <label class="label" for="withdrawal-recipient">Recipient address</label><input id="withdrawal-recipient" class="field mono" required autocomplete="off" spellcheck="false">
-  <label class="label" for="withdrawal-amount">Amount in USDC</label><div class="withdrawal-row"><input id="withdrawal-amount" class="field" required inputmode="decimal" autocomplete="off"><button class="btn btn-quiet" type="button" id="withdrawal-max">MAX</button></div>
+  <label class="label" id="withdrawal-amount-label" for="withdrawal-amount">Amount in USDC</label><div class="withdrawal-row"><input id="withdrawal-amount" class="field" required inputmode="decimal" autocomplete="off"><button class="btn btn-quiet" type="button" id="withdrawal-max">MAX</button></div>
   <p id="withdrawal-balance" class="hint"></p>
   <p id="withdrawal-estimate" class="hint">Network fee and total are calculated for review.</p>
   <p class="hint">Termul fee 0.00 USDC</p>
   <label class="withdrawal-check"><input type="checkbox" id="withdrawal-network" required> I verified this recipient accepts USDC on Arc Mainnet.</label>
+  <label class="withdrawal-check" id="withdrawal-router-confirmation" hidden><input type="checkbox" id="withdrawal-router-deposit"> I verified this exchange accepts USDC from smart contracts on Arc and the amount it will receive meets its deposit minimum.</label>
   <button class="btn btn-primary btn-full" type="submit">Review withdrawal</button>
  </form>
  <section id="withdrawal-review" hidden>

@@ -5,6 +5,9 @@ import { encodeAbiParameters, encodeEventTopics, keccak256 } from 'viem';
 import { TERMUL_MAINNET } from '../../supabase/functions/_shared/termul-mainnet.js';
 import { invoiceAbi } from '../../experiments/circle-wallet-poc/managed-preflight.js';
 import { PilotError } from '../../experiments/circle-wallet-poc/invoice-pilot.js';
+import { quoteFixture } from '../../scripts/swap-fixtures.mjs';
+import { defaultFeePolicy } from '../../src/fee-policy.js';
+import { SWAP_TOKENS } from '../../src/swap-quote.js';
 import { createManagedCircleApi } from './managed-api.js';
 import { createCircleStore, hash } from './postgrest.js';
 import { reconcilePendingCircleAttempts } from './reconcile.js';
@@ -339,4 +342,43 @@ test('persistent managed API derives wallet and credential from the account and 
   assert.notEqual(execution.status, 200);
   assert.ok(accessCount >= 4);
   assert.equal(f.count(), 0);
+});
+
+test('hosted quote previews require account and CSRF, reject untrusted fields, and recheck the same account', async t => {
+  const accountWallet = { id: walletId, address: walletAddress, blockchain: 'ARC', accountType: 'EOA' };
+  const input = { action: 'swap-preview', from: 'USDC', to: 'EURC', amount: '1000000' };
+  const prior = globalThis.fetch;
+  t.after(() => { globalThis.fetch = prior; });
+  let reads = 0, providerCalls = 0, changeAccount = false;
+  globalThis.fetch = async url => {
+    providerCalls++;
+    const endpoint = new URL(url);
+    assert.equal(endpoint.origin, 'https://li.quest');
+    assert.equal(endpoint.searchParams.get('fromAddress'), walletAddress);
+    return Response.json(quoteFixture({ from: SWAP_TOKENS.USDC, to: SWAP_TOKENS.EURC, account: walletAddress, amount: 1_000_000n }));
+  };
+  const handler = createManagedCircleApi({ enabled: true, allowExecution: true, allowArcSwap: true,
+    arc: { getChainId: async () => 5042, getCode: async () => '0x' },
+    loadPolicy: async () => defaultFeePolicy,
+    store: { rate(key) { assert.equal(key, 'circle-preview:' + walletAddress); return true; } },
+    accountSessions: { access(cookie, csrf, options) {
+      assert.equal(options, undefined);
+      if (cookie !== 'fixture=valid' || csrf !== 'fixture-csrf') throw new PilotError(403, 'CSRF rejected');
+      return { row: { id: changeAccount && ++reads % 2 === 0 ? 'changed' : 'current' }, wallet: accountWallet };
+    } },
+  });
+  const post = (body, csrf = 'fixture-csrf', origin = 'https://termul.xyz') => handler(new Request('https://termul.xyz/api/termul-circle-managed', {
+    method: 'POST', headers: { origin, 'Content-Type': 'application/json', Cookie: 'fixture=valid', 'X-Termul-CSRF': csrf }, body: JSON.stringify(body),
+  }));
+  assert.equal((await post(input, 'bad')).status, 403);
+  assert.equal((await post(input, 'fixture-csrf', 'https://example.invalid')).status, 403);
+  assert.equal((await post({ ...input, walletAddress })).status, 400);
+  assert.equal((await post({ ...input, userToken: 'ignored' })).status, 400);
+  assert.equal(providerCalls, 0);
+  const response = await post(input);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('Cache-Control'), 'no-store');
+  assert.equal((await response.json()).quote.account, walletAddress);
+  changeAccount = true;
+  assert.equal((await post(input)).status, 409);
 });

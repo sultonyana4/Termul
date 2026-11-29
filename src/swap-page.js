@@ -10,7 +10,7 @@ import { circleCompactAmount } from './circle-amount.js';
 import { circleSwapStep } from './circle-swap-review.js';
 import { transactionDialogFor, transactionExplorerUrl } from './transaction-dialog.js';
 import {
-  SWAP_TOKENS, ARC_ANY_SWAP_TOKENS, assertFreshQuote, createQuoteRequest, fetchSwapQuote, isHash, parseSwapAmount, swapRate, tokenAmount, unsigned,
+  SWAP_TOKENS, ARC_ANY_SWAP_TOKENS, QUOTE_TTL, assertFreshQuote, createQuoteRequest, fetchSwapQuote, isHash, parseSwapAmount, swapRate, tokenAmount, unsigned,
 } from './swap-quote.js';
 import { createSwapExecution, maxSwapAmount, readSwapBalances, reviewSwap, spendableAmount, swapLedger, swapTokenBalance, verifySwapRecord } from './swap-execution.js';
 import './swap.css';
@@ -39,6 +39,7 @@ let anyToken = false;
 let from = SWAP_TOKENS.USDC;
 let to = SWAP_TOKENS.EURC;
 let quoteState = { status: 'idle' };
+let circlePreview = { status: 'idle' };
 let balances = null;
 let balanceError = false;
 let reviewCheck;
@@ -74,7 +75,6 @@ const picker = createCircleArcTokenPicker({ dialog: $('#circle-arc-token-picker'
     if (side === 'send') {
       from = token;
       input.maxLength = 73 + from.decimals;
-      input.value = '';
     } else to = token;
     balances = null;
     balanceError = false;
@@ -103,7 +103,8 @@ async function hydrateArcTokens() {
       to = nextTo;
       input.maxLength = 73 + from.decimals;
       balances = null;
-      render();
+      if (busy) render();
+      else updateQuote();
       void refreshBalances();
     }
   } catch { /* The picker also supports independent address lookup. */ }
@@ -204,7 +205,22 @@ function render() {
     const current = circleReview?.reviewExpiresAt > Date.now() && Boolean(circleReview.anyToken) === anyToken &&
       samePair(circleReview) && amount === BigInt(circleReview.amount)
       ? circleReview : null;
+    const preview = circlePreview.quote?.expiresAt > Date.now() ? circlePreview.quote : null;
+    if (preview) {
+      setText('output', formatUnits(preview.received, to.decimals));
+      setText('minimum', tokenAmount(preview.minimum, to));
+      setText('rate', rateLabel(from, to, preview.amount, preview.received));
+      setText('impact', preview.priceImpact == null ? 'Unavailable' : preview.priceImpact + '%');
+      setText('route', preview.route);
+      setText('network-fee', preview.networkFee == null ? 'Unavailable' : shortGas(preview.networkFee));
+      setText('network-fee-exact', preview.networkFee == null ? '' : formatGas(preview.networkFee));
+      node('fee-details').classList.toggle('hidden', preview.networkFee == null);
+      setText('termul-fee-label', preview.feeBps ? TERMUL_FEE_LABEL : 'Termul fee');
+      setText('termul-fee', tokenAmount(preview.integratorFee, from) + ' (included)');
+      setText('provider-fee', tokenAmount(preview.providerFee, from));
+    }
     if (current) {
+      node('fee-details').classList.add('hidden');
       setText('output', circleCompactAmount(formatUnits(BigInt(current.received), to.decimals)));
       setText('minimum', circleCompactAmount(formatUnits(BigInt(current.minimum), to.decimals), 'down') + ' ' + to.symbol);
       setText('rate', rateLabel(from, to, BigInt(current.amount), BigInt(current.received)));
@@ -217,9 +233,13 @@ function render() {
       setText('provider-fee', tokenAmount(BigInt(current.providerFee), from));
     }
     setText('status', busy ? 'Checking this Circle request…' : circleStatus || (pending ? describeCircleSwap(circleAttempt)
-      : !enabled ? 'Circle Arc stablecoin swaps are disabled.' : underfunded ? `Not enough ${from.symbol} in your wallet.`
-      : balanceError ? 'Could not load balances. Try again in a moment.'
-      : 'Enter an amount and review the Arc swap quote.'));
+      : !enabled ? 'Circle Arc swaps are disabled.' : wrongChain ? 'Select an Arc Mainnet wallet.'
+      : underfunded ? `Not enough ${from.symbol} in your wallet.`
+      : circlePreview.message || (circlePreview.status === 'loading' ? 'Getting an estimated quote…'
+        : preview ? 'Estimated quote. Review for current terms.' : balanceError ? 'Could not load balances. Try again in a moment.'
+        : input.value && !amount ? `Enter a positive amount with up to ${from.decimals} decimal places.`
+        : 'Enter an amount to see an estimated quote.')));
+    if (circlePreview.status === 'error') node('status').dataset.tone = 'warning';
     submit.textContent = busy ? 'Processing…' : pending ? 'Check Circle swap status' : 'Review Circle swap';
     submit.disabled = Boolean(arcNetwork.error || busy || (!pending && (!enabled || !amount || underfunded)));
   }
@@ -232,10 +252,39 @@ function updateQuote() {
   if (!circleAttempt || circleTerminal(circleAttempt)) circleStatus = '';
   const amount = parseSwapAmount(input.value, from.decimals);
   const selection = wallet.getSelection();
-  requestQuote(!arcNetwork.error && visible && !busy && amount && selection?.type !== 'circle' ? {
-    from, to, amount, account: selection?.chainId === arcNetwork.id ? selection.address : null,
-  } : null);
+  const ready = !arcNetwork.error && visible && !busy && amount;
+  if (selection?.type === 'circle') {
+    requestQuote(null);
+    const enabled = anyToken ? selection.capabilities.arcAnyToken : selection.capabilities.arcSwap;
+    requestCirclePreview(ready && enabled && selection.chainId === arcNetwork.id ? { selection, from, to, amount, anyToken } : null);
+  } else {
+    requestCirclePreview(null);
+    requestQuote(ready ? { from, to, amount, account: selection?.chainId === arcNetwork.id ? selection.address : null } : null);
+  }
 }
+
+const requestCirclePreview = createQuoteRequest(async ({ selection, from, to, amount, anyToken }, signal) => {
+  const quote = await wallet.previewCircleArcSwap(selection, circleIntent(from, to, amount, anyToken), signal);
+  if (quote?.account?.toLowerCase() !== selection.address.toLowerCase() ||
+      quote.from?.toLowerCase() !== from.address.toLowerCase() || quote.to?.toLowerCase() !== to.address.toLowerCase() ||
+      quote.fromDecimals !== from.decimals || quote.toDecimals !== to.decimals || quote.amount !== String(amount) ||
+      !Number.isSafeInteger(quote.expiresAt) || quote.expiresAt > Date.now() + QUOTE_TTL + 2000) {
+    throw new Error('The quote does not match this swap.');
+  }
+  assertFreshQuote(quote);
+  const received = unsigned(quote.received);
+  const minimum = unsigned(quote.minimum);
+  if (!minimum || minimum > received || ![0, 10].includes(quote.feeBps)) throw new Error('The quote is unavailable.');
+  return { ...quote, amount, received, minimum, networkFee: quote.networkFee == null ? null : unsigned(quote.networkFee),
+    integratorFee: unsigned(quote.integratorFee), providerFee: unsigned(quote.providerFee) };
+}, state => {
+  circlePreview = state;
+  if (state.quote) quoteExpiry = setTimeout(() => {
+    circlePreview = { status: 'idle', message: 'The estimate expired. Change the amount or review for fresh terms.' };
+    render();
+  }, Math.max(0, state.quote.expiresAt - Date.now()));
+  if (wallet.getSelection()?.type === 'circle') render();
+});
 
 const requestQuote = createQuoteRequest(async (input, signal) => {
   const policy = await loadFeePolicy();
@@ -434,6 +483,7 @@ async function runCircleSwap(selection, { pending = false, resume } = {}) {
   if (busy || !active()) return;
   circlePoll = null;
   busy = true;
+  if (circlePreview.status === 'loading') requestCirclePreview(null);
   if (!pending && !resume) {
     circleSteps.clear();
     trackCircleAttempt(selection);
@@ -633,10 +683,13 @@ $('#swap-max').addEventListener('click', async () => {
   const selection = wallet.getSelection();
   const token = from;
   const originalInput = input.value;
+  const destination = to;
+  const mode = anyToken;
   if (!selection || busy) return;
   try {
     const amount = await maxSwapAmount(client, selection.address, token);
-    if (!busy && token === from && originalInput === input.value && sameWallet(selection, wallet.getSelection())) {
+    if (!busy && token === from && originalInput === input.value && sameWallet(selection, wallet.getSelection()) &&
+        (selection.type !== 'circle' || (destination === to && mode === anyToken))) {
       input.value = formatUnits(amount, token.decimals);
       updateQuote();
     }

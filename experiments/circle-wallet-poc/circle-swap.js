@@ -167,8 +167,48 @@ export function createCircleSwap({ arc, circle, journal, enabled = false, allowA
     } catch { return null; }
   }
 
+  async function loadQuote({ wallet, from, to, amount, anyToken, signal }) {
+    const tokens = tokenCatalog(anyToken);
+    const addresses = [arcTokenAddress(from), arcTokenAddress(to)];
+    const dynamic = anyToken && addresses.every(Boolean);
+    if (typeof from !== 'string' || typeof to !== 'string' ||
+      (dynamic ? addresses[0] === addresses[1] : !Object.hasOwn(tokens, from) || !Object.hasOwn(tokens, to) || from === to) ||
+      typeof amount !== 'string' || !/^[1-9]\d{0,77}$/.test(amount) || BigInt(amount) >= 1n << 256n) fail(400, 'Invalid Arc token pair or amount.');
+    signal?.throwIfAborted();
+    await verifyWallet(wallet);
+    const policy = await loadPolicy();
+    if (anyToken && policy?.bps !== 10) fail(503, 'The 0.1% Termul fee policy is unavailable.');
+    const assets = dynamic ? await Promise.all(addresses.map(verifyAsset)) : undefined;
+    const [source, destination] = assets ?? [tokens[from], tokens[to]];
+    signal?.throwIfAborted();
+    let q;
+    try {
+      q = await quote({ account: wallet.address, from: source, to: destination, amount: BigInt(amount), anyToken, verifiedAssets: assets },
+        signal ? AbortSignal.any([signal, AbortSignal.timeout(12_000)]) : AbortSignal.timeout(12_000), anyToken ? anyTokenFetcher : undefined, now, policy);
+    } catch (error) {
+      if (!anyToken || error instanceof PilotError) throw error;
+      if (error.message.startsWith('No supported route') || error.message.includes('route this app does not support')
+        || error.message.includes('unsupported or inconsistent Arc route')) {
+        fail(422, 'No supported Arc route for this pair and amount. Try different tokens or an amount.');
+      }
+      fail(503, 'Arc swap quotes are temporarily unavailable. No transaction was requested.');
+    }
+    return { q, policy, assets, source, destination };
+  }
+
   return {
     forget(owner) { if (review?.owner === owner) review = undefined; },
+    async preview({ wallet, from, to, amount, anyToken = false, signal }) {
+      if (!enabled || (anyToken === true && !allowAnyToken)) fail(403, 'Circle Arc quotes are disabled.');
+      if (typeof anyToken !== 'boolean') fail(400, 'Invalid Circle swap selection.');
+      const { q, policy } = await loadQuote({ wallet, from, to, amount, anyToken, signal });
+      requireFreshQuote(q);
+      return { quote: { account: q.account, from: q.from.address, to: q.to.address,
+        fromDecimals: q.from.decimals, toDecimals: q.to.decimals, amount, expiresAt: q.expiresAt,
+        received: String(q.received), minimum: String(q.minimum), route: q.route,
+        priceImpact: q.priceImpact ?? null, networkFee: q.networkFee == null ? null : String(q.networkFee),
+        feeBps: policy.bps, integratorFee: String(q.integratorFee), providerFee: String(q.providerFee) } };
+    },
     async prepare({ wallet, userToken, owner, authorize, from, to, amount, anyToken = false }) {
       if (!enabled || !journal) fail(403, 'Circle Arc swaps are disabled.');
       if (typeof anyToken !== 'boolean') fail(400, 'Invalid Circle swap selection.');
@@ -176,29 +216,7 @@ export function createCircleSwap({ arc, circle, journal, enabled = false, allowA
       const ceiling = configuredCeiling(anyToken);
       authorize();
       if (isUnresolved(await journal.latest(wallet.address))) fail(409, 'Check the previous Circle attempt before starting a swap.');
-      const tokens = tokenCatalog(anyToken);
-      const addresses = [arcTokenAddress(from), arcTokenAddress(to)];
-      const dynamic = anyToken && addresses.every(Boolean);
-      if (typeof from !== 'string' || typeof to !== 'string' ||
-        (dynamic ? addresses[0] === addresses[1] : !Object.hasOwn(tokens, from) || !Object.hasOwn(tokens, to) || from === to) ||
-        typeof amount !== 'string' || !/^[1-9]\d{0,77}$/.test(amount) || BigInt(amount) >= 1n << 256n) fail(400, 'Invalid Arc token pair or amount.');
-      await verifyWallet(wallet);
-      const policy = await loadPolicy();
-      if (anyToken && policy?.bps !== 10) fail(503, 'The 0.1% Termul fee policy is unavailable.');
-      const assets = dynamic ? await Promise.all(addresses.map(verifyAsset)) : undefined;
-      const [source, destination] = assets ?? [tokens[from], tokens[to]];
-      let q;
-      try {
-        q = await quote({ account: wallet.address, from: source, to: destination, amount: BigInt(amount), anyToken, verifiedAssets: assets },
-          AbortSignal.timeout(12_000), anyToken ? anyTokenFetcher : undefined, now, policy);
-      } catch (error) {
-        if (!anyToken || error instanceof PilotError) throw error;
-        if (error.message.startsWith('No supported route') || error.message.includes('route this app does not support')
-          || error.message.includes('unsupported or inconsistent Arc route')) {
-          fail(422, 'No supported Arc route for this pair and amount. Try different tokens or an amount.');
-        }
-        fail(503, 'Arc swap quotes are temporarily unavailable. No transaction was requested.');
-      }
+      const { q, policy, assets, source, destination } = await loadQuote({ wallet, from, to, amount, anyToken });
       await checkDeployment(arc, q.data, [q.from, q.to]);
       const approved = await allowance(q);
       const phase = approved < q.amount ? 'approval' : 'swap';

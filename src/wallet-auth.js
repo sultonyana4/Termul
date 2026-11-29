@@ -186,6 +186,10 @@ window.termulWallet = {
   circleLifi: (action, terms) => circle?.lifi(action, terms),
   circleBridge: (action, amount) => circle?.bridge(action, amount),
   async getCircleSwapStatus() { return circle?.swapStatus() ?? null; },
+  previewCircleArcSwap(expected, input, signal) {
+    if (!circle || !sameWallet(expected, selection())) throw new Error('Circle wallet is unavailable.');
+    return circle.previewArcSwap(circle.selection(), input, signal);
+  },
   sendCircleArcSwap(expected, input, hooks) {
     if (!circle || !sameWallet(expected, circle.selection())) throw new Error('Circle wallet is unavailable.');
     return circle.sendArcSwap(circle.selection(), input, hooks);

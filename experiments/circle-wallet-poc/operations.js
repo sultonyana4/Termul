@@ -212,6 +212,10 @@ export function createOperations({ circle, arc, origin, testEmail, now = Date.no
   }
 
   return async (input, account) => {
+    if (input.action === 'swap-preview' && account?.previewWallet) {
+      return swap.preview({ wallet: account.previewWallet, from: input.from, to: input.to,
+        amount: input.amount, anyToken: input.anyToken, signal: account.signal });
+    }
     if (input.action === 'local-public-invoice' && metadata) return metadata.publicInvoice(input);
     if (input.action === 'otp') return requestOtp(input);
     const { userToken } = input;

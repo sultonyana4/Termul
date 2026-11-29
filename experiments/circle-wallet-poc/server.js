@@ -85,6 +85,7 @@ const accounts = localOperations && createAccountSessions({
   },
 });
 
+const previewRate = createLocalOnrampRate();
 const onramp = createOnrampSessions({
   config: localEnabled ? onrampConfig(process.env, { local: true }) : null,
   authenticate: headers => authorizeOnramp(headers, { accounts, external: web3?.onrampIdentity }),
@@ -93,7 +94,7 @@ const onramp = createOnrampSessions({
 
 const withdrawalsEnabled = localEnabled && ready && process.env.TERMUL_WITHDRAWALS === 'enabled';
 const withdrawals = createWithdrawalApi({
-  origin: localOrigin, arc: arcRpc, enabled: withdrawalsEnabled, rate: createLocalOnrampRate(),
+  origin: localOrigin, arc: arcRpc, enabled: withdrawalsEnabled, feeEnv: process.env, rate: createLocalOnrampRate(),
   ...(withdrawalsEnabled && {
     store: openWithdrawalStore(fileURLToPath(new URL('./.env.withdrawals.sqlite', import.meta.url))),
     circle: initiateUserControlledWalletsClient({ apiKey }),
@@ -201,6 +202,24 @@ const server = createServer(async (request, response) => {
       const input = await readInput(request);
       if (['otp', 'local-public-invoice', 'wallet', 'initialization-status', 'initialize'].includes(input.action)) {
         return json(response, 200, await localOperations(input));
+      }
+      if (input?.action === 'swap-preview') {
+        if (request.headers['content-type'] !== 'application/json' ||
+            Object.keys(input).some(key => !['action', 'from', 'to', 'amount', 'anyToken'].includes(key))) {
+          throw new LocalError(400, 'Invalid Circle quote request.');
+        }
+        const getAccount = () => accounts.access(request.headers.cookie, request.headers['x-termul-csrf']);
+        const current = await getAccount();
+        if (!await previewRate('circle-preview:' + current.wallet.address.toLowerCase(), 48)) {
+          throw new LocalError(429, 'Too many quote requests. Try again shortly.');
+        }
+        const abort = new AbortController();
+        response.once('close', () => abort.abort());
+        const result = await localOperations(input, { previewWallet: current.wallet, signal: abort.signal });
+        const latest = await getAccount();
+        if (latest.row.id !== current.row.id || latest.wallet.id !== current.wallet.id ||
+            latest.wallet.address !== current.wallet.address) throw new LocalError(409, 'The selected Circle wallet changed.');
+        return json(response, 200, result);
       }
       if (!['attempt-history', 'pilot-status', 'pilot-review', 'pilot-execute', 'swap-status', 'swap-review', 'swap-execute'].includes(input.action)) {
         throw new LocalError(400, 'Invalid local wallet operation.');

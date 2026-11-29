@@ -117,7 +117,7 @@ export function createCircleWallet({ changed, sessionChanged, production = false
     return operation;
   };
 
-  async function request(action, input = {}, token = auth?.userToken) {
+  async function request(action, input = {}, token = auth?.userToken, signal) {
     try {
       if (persistent && (action.startsWith('pilot-') || action.startsWith('swap-') || action.startsWith('bridge-') ||
         action.startsWith('lifi-'))) {
@@ -126,7 +126,8 @@ export function createCircleWallet({ changed, sessionChanged, production = false
         const operation = production && action.startsWith('pilot-') ? action.slice(6) : action;
         const snapshot = selection;
         const response = await fetch(production ? '/api/termul-circle-managed' : prefix + '/api', {
-          method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(40_000),
+          method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+          signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(40_000),
           headers: { 'Content-Type': 'application/json', 'X-Termul-CSRF': account.csrf },
           body: JSON.stringify({ ...terms, action: operation }),
         });
@@ -876,6 +877,12 @@ Calldata hash ${review.calldataHash}` :
       const result = await request('swap-status', { walletId: wallet.id, walletAddress: selected.address });
       if (selected !== selection) throw new Error('The selected wallet changed.');
       return result.attempt;
+    },
+    async previewArcSwap(selected, input, signal) {
+      if (!persistent || !activeAccount() || selected !== selection || !selected.capabilities.arcSwap ||
+          (input.anyToken && !selected.capabilities.arcAnyToken)) throw new Error('Circle quotes are unavailable.');
+      const { quote } = await request('swap-preview', input, undefined, signal);
+      return quote;
     },
     async sendArcSwap(selected, input, { reviewed, submitted, active = () => true, notice = '' } = {}) {
       if (selected !== selection || !selected.capabilities.arcSwap) throw new Error('Circle Arc swaps are unavailable.');

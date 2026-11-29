@@ -19,7 +19,7 @@ export default {
       const store = createCircleStore({ url, serviceKey });
       const accounts = hostedAccountSessions({ key, store, circle, appId });
       return await createWithdrawalApi({ origin: TERMUL_MAINNET.origin, arc: arcRpc, circle,
-        store: hostedWithdrawalStore(store.walletDb), rate: store.rate, enabled: true,
+        store: hostedWithdrawalStore(store.walletDb), rate: store.rate, enabled: true, feeEnv: process.env,
         authorize: request => withdrawalIdentity(request, { accounts, external: token => store.session(token) }),
       })(request);
     } catch {

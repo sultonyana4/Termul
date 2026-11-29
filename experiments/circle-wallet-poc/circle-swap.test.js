@@ -88,6 +88,38 @@ function fixture({ initialAllowance = 0n, enabled = true, policy = defaultFeePol
     canonical: hash => { canonical = hash; }, advanceTime: ms => { time += ms; }, advanceBlock: height => { block = height; } };
 }
 
+test('informational stablecoin previews use validated terms with no authorization, review, estimate or journal writes', async t => {
+  const f = fixture();
+  t.after(() => f.journal.close());
+  const adapter = f.build({ reviews: { set() { assert.fail('Preview created a review'); } },
+    checkDeployment() { assert.fail('Preview checked execution deployment'); } });
+  for (const [from, to] of [['USDC', 'EURC'], ['EURC', 'USDC']]) {
+    const { quote } = await adapter.preview({ wallet, from, to, amount: '10000000',
+      authorize() { assert.fail('Preview called wallet authorization'); } });
+    assert.equal(quote.from, SWAP_TOKENS[from].address);
+    assert.equal(quote.to, SWAP_TOKENS[to].address);
+    assert.equal(quote.reviewId, undefined);
+    assert.equal(quote.data, undefined);
+    assert.ok(BigInt(quote.received) >= BigInt(quote.minimum));
+  }
+  await assert.rejects(adapter.preview({ wallet, from: 'USDC', to: 'EURC', amount: '0' }), /Invalid Arc token pair or amount/);
+  assert.equal(f.calls(), 0);
+  assert.equal(f.journal.latest(wallet.address), null);
+});
+
+test('Circle preview rejects expired quotes and forwards cancellation to the quote loader', async t => {
+  const f = fixture();
+  t.after(() => f.journal.close());
+  const controller = new AbortController();
+  const adapter = f.build({ quote: async (_, signal) => {
+    controller.abort();
+    assert.equal(signal.aborted, true);
+    return { expiresAt: 0 };
+  } });
+  await assert.rejects(adapter.preview({ ...f.input, signal: controller.signal }), /quote expired/i);
+  assert.equal(f.calls(), 0);
+});
+
 test('Circle Arc swap reserves a single challenge, verifies the exact approval, then independently verifies settlement', async t => {
   const f = fixture();
   t.after(() => f.journal.close());

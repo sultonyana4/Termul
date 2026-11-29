@@ -49,6 +49,22 @@ export function createManagedCircleApi({ circle, arc, store, enabled = false, al
       const header = request.headers.get('cookie');
       const csrf = request.headers.get('x-termul-csrf');
       const input = await readJson(request);
+      if (input?.action === 'swap-preview') {
+        if (!accountSessions) deny(401, 'Sign in to Termul to see Circle quotes.');
+        if (Object.keys(input).some(key => !['action', 'from', 'to', 'amount', 'anyToken'].includes(key))) {
+          deny(400, 'Invalid Circle quote request.');
+        }
+        const current = await accountSessions.access(header, csrf);
+        if (!await store.rate('circle-preview:' + current.wallet.address.toLowerCase(), 48)) {
+          deny(429, 'Too many quote requests. Try again shortly.');
+        }
+        const body = await swap.preview({ wallet: current.wallet, from: input.from, to: input.to,
+          amount: input.amount, anyToken: input.anyToken, signal: request.signal });
+        const latest = await accountSessions.access(header, csrf);
+        if (latest.row.id !== current.row.id || latest.wallet.id !== current.wallet.id ||
+            latest.wallet.address !== current.wallet.address) deny(409, 'The selected Circle wallet changed.');
+        return json(body);
+      }
       if (accountSessions && transferReads.has(input?.action)) {
         if (Object.keys(input).length !== 1) deny(400, 'Invalid Circle request.');
         const { wallet, auth } = await accountSessions.access(header, csrf, { optionalCredentials: true });
