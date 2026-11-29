@@ -25,7 +25,8 @@ import { ARC_ANY_SWAP_TOKENS, SWAP_TOKENS } from '../src/swap-quote.js';
 const port = Number(process.env.TERMUL_CIRCLE_BROWSER_PORT ?? 5173);
 const origin = `http://localhost:${port}`;
 const onrampOnly = process.env.TERMUL_CIRCLE_BROWSER_ONRAMP_ONLY === '1';
-const withdrawalOnly = process.env.TERMUL_CIRCLE_BROWSER_WITHDRAWAL_ONLY === '1';
+const withdrawalPopupOnly = process.env.TERMUL_CIRCLE_BROWSER_WITHDRAWAL_POPUP_ONLY === '1';
+const withdrawalOnly = withdrawalPopupOnly || process.env.TERMUL_CIRCLE_BROWSER_WITHDRAWAL_ONLY === '1';
 const withdrawalManual = process.env.TERMUL_WITHDRAWALS_MANUAL;
 const withdrawalFee = process.env.TERMUL_CIRCLE_BROWSER_WITHDRAWAL_FEE === '1';
 const quoteOnly = process.env.TERMUL_CIRCLE_BROWSER_QUOTE_ONLY === '1';
@@ -2238,7 +2239,11 @@ async function checkWithdrawalBrowser(isCircle, width) {
           if (!circleChallenge || !await page.evaluate(() => window.mockCircleApproved === true)) return { data: { transactions: [] } };
           submitted = raw(circleChallenge.callData, 8);
           return { data: { transactions: [{ id: circleChallengeId, walletId: wallet.id, refId: circleChallenge.refId,
-            blockchain: 'ARC', operation: 'CONTRACT_EXECUTION', txHash }] } };
+            blockchain: 'ARC', operation: 'CONTRACT_EXECUTION', ...(!withdrawalPopupOnly && { txHash }) }] } };
+        },
+        async getTransaction({ id }) {
+          return { data: { transaction: { id, walletId: wallet.id, refId: circleChallenge.refId,
+            blockchain: 'ARC', operation: 'CONTRACT_EXECUTION', txHash } } };
         },
         async getUserChallenge() { return { data: { challenge: { id: circleChallengeId, status: 'PENDING' } } }; },
       },
@@ -2308,6 +2313,24 @@ async function checkWithdrawalBrowser(isCircle, width) {
     else await page.getByRole('button', { name: 'Approve simulated Web3 withdrawal' }).click();
     const history = page.locator('#withdrawal-history');
     await history.getByText('0.100001 USDC · Pending confirmation').waitFor();
+    if (withdrawalPopupOnly) {
+      const popup = page.locator('#transaction-dialog');
+      assert.equal(await popup.isVisible(), false);
+      settleEnabled = true;
+      await popup.getByRole('heading', { name: 'Withdrawal Successful', exact: true }).waitFor({ timeout: 18_000 });
+      const explorer = popup.getByRole('link', { name: 'View on Arc Explorer' });
+      assert.equal(await explorer.getAttribute('href'), arcNetwork.explorerUrl + '/tx/' + txHash);
+      assert.equal(await explorer.getAttribute('target'), '_blank');
+      assert.equal(await popup.locator('[data-transaction-hash]').textContent(), txHash);
+      await popup.getByRole('button', { name: 'Done' }).click();
+      const refreshed = page.waitForResponse(response => response.request().postData()?.includes('"action":"history"'));
+      await history.getByRole('button', { name: 'Check status' }).click();
+      await refreshed;
+      await page.waitForFunction(() => !document.getElementById('withdrawal-refresh').disabled);
+      assert.equal(await popup.isVisible(), false);
+      assert.equal(await withdraw.isEnabled(), true);
+      return;
+    }
     await page.reload();
     if (!isCircle) {
       try { await history.waitFor({ timeout: 4000 }); }
@@ -2326,6 +2349,7 @@ async function checkWithdrawalBrowser(isCircle, width) {
     await history.getByRole('button', { name: 'Check status' }).click();
     await history.getByText('0.100001 USDC · Confirmed on Arc').waitFor();
     assert.equal(await history.getByRole('link', { name: txHash }).getAttribute('href'), arcNetwork.explorerUrl + '/tx/' + txHash);
+    if (isCircle) await page.locator('#transaction-dialog').getByRole('button', { name: 'Done' }).click();
     await page.waitForFunction(() => document.querySelector('#wallet-asset-usdc').textContent === '0.899119');
     assert.ok(balanceReads > before);
     assert.equal(isCircle ? circleChallenge.callData : web3Prompts, isCircle ? call.data : 1);
@@ -2351,7 +2375,10 @@ try {
     await checkCircleQuotePreview();
     console.log('Circle automatic quote Chromium: 1 passed, 0 failed.');
   } else if (withdrawalOnly) {
-    if (withdrawalManual) {
+    if (withdrawalPopupOnly) {
+      await checkWithdrawalBrowser(true, 1440);
+      console.log('Circle withdrawal success popup: 1 passed, 0 failed.');
+    } else if (withdrawalManual) {
       if (!['circle', 'web3'].includes(withdrawalManual)) throw new Error('Use TERMUL_WITHDRAWALS_MANUAL=circle or web3.');
       await checkWithdrawalBrowser(withdrawalManual === 'circle', withdrawalManual === 'circle' ? 1280 : 390);
     } else {

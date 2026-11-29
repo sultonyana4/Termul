@@ -23,6 +23,8 @@ const sample = () => ({ ...terms, amountBase: '125001', sender: address });
 
 function fixture(t, type = 'external', feeEnv = {}) {
   let raw, receipt, challenge, estimateInput, reference, circleFailure, providerPhase = 'PENDING';
+  let providerMode, recoveries = 0;
+  const providerId = '22222222-2222-4222-8222-222222222222';
   const store = openWithdrawalStore(':memory:');
   t.after(() => store.close());
   let time = Date.now();
@@ -46,12 +48,17 @@ function fixture(t, type = 'external', feeEnv = {}) {
       if (circleFailure) throw new Error('Unknown provider outcome');
       return { data: { challengeId } };
     },
-    listTransactions: async () => ({ data: { transactions: raw ? [{ id: challengeId, refId: reference, walletId: challengeId,
-      blockchain: 'ARC', operation: 'CONTRACT_EXECUTION', txHash: raw.hash }] : [] } }),
-    getUserChallenge: async () => ({ data: { challenge: { id: challengeId, status: providerPhase } } }),
+    listTransactions: async () => ({ data: { transactions: raw && providerMode !== 'challenge' ? [{ id: providerId, refId: reference,
+      walletId: challengeId, blockchain: 'ARC', operation: 'CONTRACT_EXECUTION', ...(!providerMode && { txHash: raw.hash }) }] : [] } }),
+    getUserChallenge: async () => ({ data: { challenge: { id: challengeId, status: providerPhase, type: 'CONTRACT_EXECUTION',
+      ...(providerMode === 'challenge' && { correlationIds: [providerId] }) } } }),
+    getTransaction: async ({ id }) => ({ data: { transaction: { id, walletId: challengeId, blockchain: 'ARC',
+      operation: 'CONTRACT_EXECUTION', refId: providerMode === 'wrong-reference' ? 'other' : reference, txHash: raw.hash } } }),
   };
-  const api = createWithdrawalApi({ origin, arc, circle, store, authorize: () => async () => identity,
-    rate: () => true, enabled: true, feeEnv, now: () => time });
+  const api = createWithdrawalApi({ origin, arc, circle, store, authorize: () => async (_execution, recover) => {
+    if (recover) { recoveries++; return { ...identity, userToken: 'renewed-fixture' }; }
+    return identity;
+  }, rate: () => true, enabled: true, feeEnv, now: () => time });
   const request = (action, data = {}) => api(new Request(origin + '/withdrawals', {
     method: 'POST', headers: { 'Content-Type': 'application/json', Origin: origin },
     body: JSON.stringify({ action, ...data }),
@@ -59,6 +66,9 @@ function fixture(t, type = 'external', feeEnv = {}) {
   return { arc, request, store, estimate: () => estimateInput, challenge: () => challenge, owner: owner => { identity = { ...identity, owner }; },
     expire: () => { time += 90_000; }, nonce: value => { nonce = value; }, circleFailure: () => { circleFailure = true; },
     providerPhase: value => { providerPhase = value; },
+    providerMode: value => { providerMode = value; },
+    expireCredential: () => { identity = { ...identity, userToken: undefined }; },
+    recoveries: () => recoveries,
     settleRouter(record, { missingFee = false, status = 'success', finalized = true, wrongValue = false } = {}) {
       const call = withdrawalCall(record);
       const { gross, net, termulFee } = withdrawalAmounts(record.amountBase, 10);
@@ -299,4 +309,40 @@ test('fee-enabled Web3 decline releases the nonce reservation and a finalized re
   const result = (await body(await f.request('report', { id: reverted.id, transactionHash: txHash }))).record;
   assert.equal(result.phase, 'failed');
   assert.equal(result.actualFee, '1100000000000000');
+});
+
+test('Circle Check status recovers the existing withdrawal from transaction details and releases the lock only after Arc proof', async t => {
+  const f = fixture(t, 'circle', { ...feeConfig });
+  const { record } = await body(await f.request('review', { ...terms, confirmedRouterDeposit: true }));
+  await body(await f.request('begin', { id: record.id, confirmed: true }));
+  f.providerMode('wrong-reference');
+  f.settleRouter(record);
+  const status = async (recover = false) => (await body(await f.request('status', { id: record.id, recover }))).record;
+  assert.equal((await status()).phase, 'awaiting');
+
+  f.providerMode('summary-only');
+  f.expireCredential();
+  assert.equal((await status()).phase, 'awaiting');
+  assert.equal(f.recoveries(), 0);
+  f.settleRouter(record, { finalized: false });
+  assert.equal((await status(true)).phase, 'pending');
+  assert.equal(f.recoveries(), 1);
+  assert.equal((await f.store.get({ owner: 'fixture-owner', sender: address }, record.id)).phase, 'pending');
+
+  f.settleRouter(record);
+  const confirmed = await status(true);
+  assert.deepEqual([confirmed.phase, confirmed.hash, f.recoveries()], ['confirmed', txHash, 1]);
+  assert.equal((await f.store.get({ owner: 'fixture-owner', sender: address }, record.id)).phase, 'confirmed');
+  assert.equal(f.challenge().refId, record.id);
+});
+
+test('Circle can locate a withdrawal by the existing challenge when the transaction list is empty', async t => {
+  const f = fixture(t, 'circle');
+  const record = await review(f.request);
+  await body(await f.request('begin', { id: record.id, confirmed: true }));
+  f.providerMode('challenge');
+  f.providerPhase('COMPLETE');
+  f.settle();
+  const { record: recovered } = await body(await f.request('status', { id: record.id }));
+  assert.deepEqual([recovered.phase, recovered.hash], ['confirmed', txHash]);
 });

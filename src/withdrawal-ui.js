@@ -3,9 +3,13 @@ import { arcNetwork } from './arc-network.js';
 import { withdrawalCall, withdrawalScale } from './withdrawal-fee.js';
 import { assertWalletProvider, sameWallet } from './wallet-provider.js';
 import { withdrawalEndpoint } from './withdrawal-request.js';
+import { transactionDialogFor, transactionExplorerUrl } from './transaction-dialog.js';
 
 const byId = id => document.getElementById(id);
 const dialog = byId('withdrawal-dialog');
+const transactions = transactionDialogFor(byId('transaction-dialog'));
+const popupScope = Symbol('circle-withdrawal');
+const network = { name: arcNetwork.name, explorerUrl: arcNetwork.explorerUrl, explorerName: 'Arc Explorer' };
 const draft = byId('withdrawal-draft');
 const button = byId('wallet-withdraw');
 const status = byId('withdrawal-status');
@@ -21,6 +25,8 @@ const available = fetch(withdrawalEndpoint, { cache: 'no-store', redirect: 'erro
 let routerFeeRequested = false;
 let selected, review, generation = 0, submitting = false, checking = false;
 const announced = new Set();
+const circleAttempts = new Set();
+let circlePoll, circlePollUntil = 0;
 const active = phase => ['awaiting', 'uncertain', 'pending'].includes(phase);
 const labels = { awaiting: 'Awaiting authorization or submission', uncertain: 'Submission uncertain', pending: 'Pending confirmation',
   confirmed: 'Confirmed on Arc', failed: 'Transaction reverted', cancelled: 'Authorization cancelled or expired' };
@@ -118,17 +124,26 @@ function drawHistory(rows, wallet) {
   byId('withdraw-note').textContent = button.disabled && !submitting ? 'Check the active withdrawal in history before starting another.' : '';
 }
 
-async function refresh({ reconcile = true } = {}) {
+async function refresh({ reconcile = true, recover = false } = {}) {
   const wallet = selected;
   if (!current(wallet) || checking) return;
+  clearTimeout(circlePoll);
   checking = true;
   historyRefresh.disabled = true;
   try {
     let { records } = await api(wallet, { action: 'history' });
+    if (!current(wallet)) return;
+    if (wallet.type === 'circle') {
+      for (const row of records) if (active(row.phase)) circleAttempts.add(row.id);
+    }
     if (reconcile) records = await Promise.all(records.map(async row => {
       if (!active(row.phase)) return row;
-      try { return (await api(wallet, { action: 'status', id: row.id })).record; }
-      catch { return row; }
+      try {
+        return (await api(wallet, { action: 'status', id: row.id, ...(recover && wallet.type === 'circle' && { recover: true }) })).record;
+      } catch (error) {
+        if (recover && wallet.type === 'circle') throw error;
+        return row;
+      }
     }));
     if (!current(wallet)) return;
     historyStatus.textContent = records.length ? '' : 'No withdrawals yet.';
@@ -136,6 +151,24 @@ async function refresh({ reconcile = true } = {}) {
     for (const row of records) if (row.phase === 'confirmed' && !announced.has(row.id)) {
       announced.add(row.id);
       void window.arusPayRefreshSync?.(wallet);
+    }
+    if (wallet.type === 'circle') {
+      const confirmed = records.find(row => row.phase === 'confirmed' &&
+        circleAttempts.has(row.id) && transactionExplorerUrl(network, row.hash));
+      if (confirmed) {
+        const receipt = transactions.begin({ network, scope: popupScope, type: 'USDC withdrawal',
+          amount: usdc(confirmed.amountBase, 6), detail: confirmed.recipient, origin: button,
+          successTitle: 'Withdrawal Successful', assets: ['USDC'] });
+        receipt.update('confirmed', { verifiedHash: confirmed.hash, message: 'Your withdrawal was confirmed on Arc.' });
+      }
+      const pending = records.some(row => active(row.phase));
+      for (const row of records) if (!active(row.phase)) circleAttempts.delete(row.id);
+      // Circle can return from approval before Arc finality. Check for the receipt while the dashboard is open.
+      if (!pending) circlePollUntil = 0;
+      else {
+        circlePollUntil ||= Date.now() + 60_000;
+        if (Date.now() < circlePollUntil) circlePoll = setTimeout(() => void refresh(), 8_000);
+      }
     }
   } catch (error) {
     if (current(wallet)) {
@@ -212,6 +245,7 @@ async function authorizeWithdrawal() {
     const provider = wallet.type === 'external' ? await window.termulWallet.getProvider(wallet) : undefined;
     if (provider) await assertWalletProvider(provider, wallet.address);
     if (!stillCurrent()) return;
+    if (wallet.type === 'circle') circleAttempts.add(terms.id);
     if (!provider) dialog.close();
     const { record } = await api(wallet, { action: 'begin', id: terms.id, confirmed: true }, stillCurrent);
     if (!stillCurrent()) return;
@@ -264,7 +298,7 @@ draft.addEventListener('submit', event => { event.preventDefault(); void quote('
 maximum.addEventListener('click', () => void quote('max'));
 byId('withdrawal-edit').addEventListener('click', () => { clearReview(); byId('withdrawal-recipient').focus(); });
 sendButton.addEventListener('click', () => void authorizeWithdrawal());
-historyRefresh.addEventListener('click', () => void refresh());
+historyRefresh.addEventListener('click', () => void refresh({ recover: true }));
 dialog.addEventListener('close', () => { if (!submitting) clearReview(); });
 
 window.termulWithdrawals = {
@@ -272,6 +306,10 @@ window.termulWithdrawals = {
     const wallet = visible ? window.termulWallet?.getSelection() : undefined;
     if ((!wallet && !selected) || sameWallet(wallet, selected)) return;
     selected = wallet;
+    clearTimeout(circlePoll);
+    circlePollUntil = 0;
+    circleAttempts.clear();
+    transactions.clear(popupScope);
     clearReview();
     if (dialog.open) dialog.close();
     button.disabled = true;

@@ -9,6 +9,7 @@ import { withdrawalCall } from '../../src/withdrawal-fee.js';
 
 const uuid = value => typeof value === 'string' && /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i.test(value);
 const terminal = new Set(['confirmed', 'failed', 'cancelled']);
+const activeWithdrawal = phase => phase !== 'review' && !terminal.has(phase);
 const hash = value => createHash('sha256').update(value).digest('hex');
 const reply = (status, fields) => Response.json(fields, { status, headers: { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' } });
 const fields = {
@@ -16,7 +17,7 @@ const fields = {
   review: ['chainId', 'asset', 'recipient', 'destination', 'exchange', 'amount', 'confirmedNetwork', 'confirmedRouterDeposit'],
   begin: ['id', 'confirmed'],
   history: [],
-  status: ['id'],
+  status: ['id', 'recover'],
   report: ['id', 'transactionHash', 'declined'],
 };
 function publicRecord({ id, sender, recipient, destination, exchange, phase, createdAt, expiresAt, nonce,
@@ -27,7 +28,7 @@ function publicRecord({ id, sender, recipient, destination, exchange, phase, cre
 
 export function withdrawalIdentity(request, { accounts, external }) {
   const { headers } = request;
-  return async (execution = false) => {
+  return async (execution = false, recover = false) => {
     if (headers.has('Authorization')) {
       const bearer = /^Bearer ([a-f0-9]{64})$/.exec(headers.get('Authorization'))?.[1];
       const proof = bearer && await external?.(bearer);
@@ -37,7 +38,7 @@ export function withdrawalIdentity(request, { accounts, external }) {
     }
     if (!accounts) throw reject(401, 'Sign in to your Circle wallet.');
     const { row, wallet, auth } = await accounts.access(headers.get('Cookie'), headers.get('X-Termul-CSRF'),
-      execution ? { wallet: true, fresh: true } : { optionalCredentials: true });
+      execution ? { wallet: true, fresh: true } : recover ? { wallet: true, proof: false } : { optionalCredentials: true });
     if (wallet.blockchain !== 'ARC' || wallet.accountType !== 'EOA') throw reject(403, 'Select an Arc Mainnet Circle EOA.');
     return { sender: getAddress(wallet.address), owner: hash('circle:' + row.state.userId + ':' + wallet.id),
       binding: row.id, walletId: wallet.id, userToken: auth?.userToken, type: 'circle' };
@@ -66,12 +67,24 @@ export function createWithdrawalApi({ origin, arc, circle, store, authorize, rat
       const match = await lookupPilotTransaction(circle, {
         walletId: wallet.walletId, walletAddress: record.sender, idempotencyKey: record.id, target: withdrawalCall(record).to,
       }, wallet.userToken);
-      if (match) {
-        if (isHash(match.txHash)) transactionHash = match.txHash;
-      } else if (record.challengeId) {
+      let providerId = match?.id;
+      if (isHash(match?.txHash)) transactionHash = match.txHash;
+      if (!match && record.challengeId) {
         const { data } = await circle.getUserChallenge({ userToken: wallet.userToken, challengeId: record.challengeId });
         const challenge = data?.challenge;
-        closedChallenge = challenge?.id === record.challengeId && ['FAILED', 'EXPIRED'].includes(challenge.status);
+        if (challenge?.id === record.challengeId && challenge.type === 'CONTRACT_EXECUTION') {
+          const ids = challenge.correlationIds;
+          if (Array.isArray(ids) && ids.length === 1 && uuid(ids[0])) providerId = ids[0];
+          closedChallenge = !providerId && ['FAILED', 'EXPIRED'].includes(challenge.status);
+        }
+      }
+      if (!transactionHash && providerId) {
+        const { data } = await circle.getTransaction({ userToken: wallet.userToken, id: providerId });
+        const tx = data?.transaction;
+        if (tx?.id === providerId && tx.refId === record.id && tx.walletId === wallet.walletId &&
+            tx.blockchain === 'ARC' && tx.operation === 'CONTRACT_EXECUTION' && isHash(tx.txHash)) {
+          transactionHash = tx.txHash;
+        }
       }
     }
     if (transactionHash) {
@@ -103,7 +116,7 @@ export function createWithdrawalApi({ origin, arc, circle, store, authorize, rat
         throw reject(400, 'Invalid withdrawal request.');
       }
       const identity = authorize(request);
-      const wallet = await identity(action === 'begin');
+      let wallet = await identity(action === 'begin');
       if (!await rate('withdrawal:global', 120) || !await rate('withdrawal:' + wallet.owner, 24)) {
         throw reject(429, 'Wait before making another withdrawal request.');
       }
@@ -126,7 +139,14 @@ export function createWithdrawalApi({ origin, arc, circle, store, authorize, rat
       if (!uuid(input.id)) throw reject(400, 'Invalid withdrawal identifier.');
       let record = await store.get(wallet, input.id);
       if (!record) throw reject(404, 'Withdrawal not found.');
-      if (action === 'status') return reply(200, { record: publicRecord(await reconcile(record, wallet)) });
+      if (action === 'status') {
+        if (input.recover === true && wallet.type === 'circle' && !wallet.userToken && !record.hash && activeWithdrawal(record.phase)) {
+          const renewed = await identity(false, true);
+          if (renewed.owner !== wallet.owner || renewed.binding !== wallet.binding) throw reject(409, 'The wallet session changed.');
+          wallet = renewed;
+        }
+        return reply(200, { record: publicRecord(await reconcile(record, wallet)) });
+      }
       if (action === 'report') {
         if (wallet.type !== 'external' || record.phase === 'review' || terminal.has(record.phase)) throw reject(409, 'This attempt cannot be updated.');
         if (input.declined === true && !input.transactionHash && record.phase === 'awaiting' &&
