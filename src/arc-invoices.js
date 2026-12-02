@@ -1,11 +1,10 @@
+import { arcPollDelay } from './arc-poll.js';
 import {
-  createPublicClient,
   decodeEventLog,
   encodeFunctionData,
   erc20Abi,
   formatUnits,
   getAddress,
-  http,
   isAddress,
   numberToHex,
   zeroAddress,
@@ -18,20 +17,19 @@ import {
   isAmbiguousPaymentError,
   isCircleInvoiceFeeReviewError,
   isInvoiceReadError,
-  matchesPaymentTransaction,
   pollPaymentReconciliation,
   reconcilePaymentAttempt,
   averagePaymentTime,
   submitPaymentOnce,
 } from './payment-result.js';
 import {
-  matchesInvoiceCreationTransaction,
   pollInvoiceCreationReconciliation,
   reconcileInvoiceCreationAttempt,
   submitInvoiceCreationOnce,
 } from './invoice-creation.js';
 import { createInvoiceForm, MAX_UINT256 } from './invoice-form.js';
 import { metadataApi } from './metadata-api.js';
+import { publicArcClient as publicClient } from './arc-client.js';
 import { arcNetwork, validatePaymentLinkNetwork, verifyInvoiceDeployment } from './arc-network.js';
 import { transactionDialogFor } from './transaction-dialog.js';
 import { arcReadFailure, describeArcReadFailure, readArc } from './arc-read.js';
@@ -39,18 +37,21 @@ import { arcReadFailure, describeArcReadFailure, readArc } from './arc-read.js';
 const { chain, name: networkName, rpcUrl: ARC_RPC, contractAddress: CONTRACT_ADDRESS,
   deploymentBlock: CONTRACT_START_BLOCK, explorerUrl: EXPLORER } = arcNetwork;
 const CHAIN_ID = chain?.id;
-const LOG_BLOCK_RANGE = 9999n;
+const PAYMENT_LOOKBACK_BLOCKS = 10n;
+const indexedHistoryUrl = import.meta.env.TERMUL_LOCAL_CIRCLE ? '/__termul_circle/history' : '/api/termul-arc-history';
 const MAX_FORMATTED_TIMESTAMP = 253402300799n;
 const STATUS = { none: 0, open: 1, paid: 2, cancelled: 3 };
 const uncertainPaymentAttempts = new Map();
 const paymentReconciliationWatchers = new Map();
+const finalizedPayments = new Map();
 const paymentReconciliationWatchComplete = new Set();
 const runPaymentSubmissionIfIdle = createPaymentSubmissionGate();
 const runInvoiceCreationIfIdle = createPaymentSubmissionGate();
 const transactionDialog = transactionDialogFor(document.getElementById('transaction-dialog'));
 const transactionNetwork = { name: networkName, explorerName: 'Arc Explorer', explorerUrl: EXPLORER };
 let dashboardSync;
-let merchantScan;
+let historyController;
+let historyPage;
 let historyTimer;
 let sharedLinkError = null;
 let creationRequiresReview = false;
@@ -122,7 +123,6 @@ const invoiceAbi = [
   },
 ];
 
-const publicClient = chain && createPublicClient({ chain, transport: http(ARC_RPC, { retryCount: 0, timeout: 10_000 }) });
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => [...document.querySelectorAll(selector)];
 const invoiceForm = createInvoiceForm($('#invoice-form'));
@@ -284,7 +284,7 @@ function readInvoiceResult(result) {
 }
 
 async function getOnchainInvoice(merchant, invoiceId, verify = true, blockNumber) {
-  if (verify) await verifyInvoiceDeployment(publicClient, arcNetwork);
+  if (verify) await verifyInvoiceDeployment(publicClient, arcNetwork, { fresh: false });
   const expectedMerchant = getAddress(merchant);
   const result = await publicClient.readContract({
     address: CONTRACT_ADDRESS,
@@ -407,92 +407,115 @@ function clearLocalPaymentAttemptCache() {
 }
 
 async function getInvoicePaymentLogs(merchant, invoiceId) {
-  if (import.meta.env.TERMUL_LOCAL_CIRCLE) {
-    const { invoice } = await localHistory({ merchant, invoiceId }).catch(() => ({}));
-    if (/^0x[\da-f]{64}$/i.test(invoice?.paymentTxHash ?? '')) return [{ transactionHash: invoice.paymentTxHash }];
-    const event = invoiceAbi.find(item => item.name === 'InvoicePaid');
-    const head = await readArc(() => publicClient.getBlock({ blockTag: 'finalized' }));
-    if (head.number < CONTRACT_START_BLOCK) return [];
-    const start = head.number - LOG_BLOCK_RANGE + 1n;
-    return readArc(() => publicClient.getLogs({ address: CONTRACT_ADDRESS, event, strict: true,
-      args: { merchant: getAddress(merchant), invoiceId }, fromBlock: start > CONTRACT_START_BLOCK ? start : CONTRACT_START_BLOCK, toBlock: head.number }));
-  }
-  const event = invoiceAbi.find((item) => item.type === 'event' && item.name === 'InvoicePaid');
-  const latestBlock = await readArc(() => publicClient.getBlockNumber());
-  let range = LOG_BLOCK_RANGE;
-  for (let toBlock = latestBlock; toBlock >= CONTRACT_START_BLOCK;) {
-    const fromBlock = toBlock - range + 1n > CONTRACT_START_BLOCK
-      ? toBlock - range + 1n
-      : CONTRACT_START_BLOCK;
-    const page = await readArc(() => publicClient.getLogs({
-      address: CONTRACT_ADDRESS,
-      event,
-      strict: true,
-      args: { merchant: getAddress(merchant), invoiceId },
-      fromBlock,
-      toBlock,
-    })).catch(error => {
-      if (arcReadFailure(error) !== 'range' || range <= 1n) throw error;
-      range /= 2n;
-      return null;
-    });
-    if (!page) continue;
-    if (page.length) return page;
-    if (fromBlock === CONTRACT_START_BLOCK) break;
-    toBlock = fromBlock - 1n;
-  }
-  return [];
+  const indexed = await indexedHistory({ merchant, invoiceId }).catch(() => null);
+  if (/^0x[\da-f]{64}$/i.test(indexed?.invoice?.paymentTxHash ?? '')) return [{ transactionHash: indexed.invoice.paymentTxHash }];
+  const event = invoiceAbi.find(item => item.name === 'InvoicePaid');
+  const head = await publicClient.getBlock({ blockTag: 'finalized' });
+  if (typeof head.number !== 'bigint' || head.number < CONTRACT_START_BLOCK) return [];
+  const start = head.number - PAYMENT_LOOKBACK_BLOCKS + 1n;
+  return publicClient.getLogs({ address: CONTRACT_ADDRESS, event, strict: true,
+    args: { merchant: getAddress(merchant), invoiceId },
+    fromBlock: start > CONTRACT_START_BLOCK ? start : CONTRACT_START_BLOCK, toBlock: head.number });
 }
 
-async function localHistory(input) {
-  const response = await fetch('/__termul_circle/history', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    cache: 'no-store', signal: AbortSignal.timeout(5000), body: JSON.stringify(input) });
-  if (!response.ok) throw new Error('The local Arc invoice index is unavailable. Use Refresh to reconnect.');
+async function indexedHistory(input, signal) {
+  const timeout = AbortSignal.timeout(5500);
+  const response = await fetch(indexedHistoryUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    cache: 'no-store', redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    body: JSON.stringify(input) });
+  if (!response.ok) throw new Error('The Arc invoice index is temporarily unavailable.');
   return response.json();
 }
 
-async function syncLocalHistory(merchant, active) {
-  const metadata = metadataApi.listInvoices(merchant).catch(() => null);
-  const state = await localHistory({ merchant });
-  const result = await metadata;
-  if (!active()) return;
-  const details = new Map((result?.invoices ?? []).filter(row => row.merchant_address?.toLowerCase() === merchant.toLowerCase())
-    .map(row => [row.invoice_id, row]));
-  const rows = state.invoices.map(invoice => {
-    const row = details.get(invoice.invoiceId);
-    return row ? { ...invoice, name: row.client_name || invoice.name, email: row.client_email,
-      description: row.description || invoice.description } : invoice;
-  });
-  if (state.status === 'current' || state.coverageStarted || rows.length) {
-    window.arusPayApi?.replaceInvoices(rows, state.status === 'current' ? 'success' : 'partial');
-  } else window.arusPayApi?.setInvoiceSyncState(state.status === 'unavailable' ? 'error' : 'loading');
-  const rate = state.issue === 'rate-limited' ? 'Arc RPC is rate-limiting history reads. ' : '';
-  const text = state.status === 'current' ? `${rows.length} verified Arc invoice${rows.length === 1 ? '' : 's'}.`
-    : state.status === 'unavailable' ? `${rate}Invoice history is unavailable. Sync will resume automatically.`
-      : state.recentFromBlock ? `${rate}Showing recent verified Arc activity and saved history. Totals are incomplete while earlier blocks sync.`
-        : state.coverageStarted ? `${rate}Showing verified history through block ${state.throughBlock}. Totals are incomplete while sync resumes.`
-        : 'Indexing finalized Arc invoice history. Totals will appear after sync completes.';
-  setInvoiceSyncStatus(text + (state.status === 'current' && !result ? ' Showing verified Arc records without offchain details.' : ''));
-  scheduleLocalHistory(merchant, active, state.status === 'current' ? 25_000 : 5000);
+const historyVisible = () => !document.hidden && !$('#dashboard-view').classList.contains('hidden');
+function stopHistory() {
+  clearTimeout(historyTimer);
+  historyController?.abort();
+  historyController = null;
 }
 
-function scheduleLocalHistory(merchant, active, delay = 5000) {
-  historyTimer = setTimeout(() => {
-    if (!active()) return;
-    if (document.hidden || $('#dashboard-view').classList.contains('hidden')) {
-      scheduleLocalHistory(merchant, active, delay);
+async function syncIndexedHistory(merchant, active) {
+  if (!active() || !historyVisible() || historyController) return;
+  const controller = historyController = new AbortController();
+  let delay = 30_000;
+  try {
+    const page = historyPage?.merchant === merchant ? historyPage : null;
+    const state = await indexedHistory({ merchant, ...(page && { after: page.after }) }, controller.signal);
+    const details = page?.details ?? await metadataApi.listInvoices(merchant).catch(() => null);
+    if (!active() || controller.signal.aborted || !historyVisible()) return;
+    // If coverage moved while reading multiple pages, restart from the first page.
+    const coverage = [state.throughBlock, state.targetBlock, state.recentThroughBlock].join(':');
+    if (page && page.coverage !== coverage) {
+      historyPage = null;
+      window.arusPayApi?.setInvoiceSyncState('partial');
+      setInvoiceSyncStatus('History changed during sync. Totals are incomplete while the pages reload.');
+      delay = 2500;
       return;
     }
-    void syncLocalHistory(merchant, active).catch(error => {
-      if (!active()) return;
-      setInvoiceSyncStatus(error.message);
-      scheduleLocalHistory(merchant, active);
-    });
-  }, delay);
+    const metadata = new Map((details?.invoices ?? []).filter(row => row.merchant_address?.toLowerCase() === merchant.toLowerCase()
+      && row.chain_id === CHAIN_ID && row.contract_address?.toLowerCase() === CONTRACT_ADDRESS)
+      .map(row => [row.invoice_id.toLowerCase(), row]));
+    const rows = [...(page?.rows ?? []), ...state.invoices.map(invoice => {
+      const row = metadata.get(invoice.invoiceId.toLowerCase());
+      if (!row) return invoice;
+      const name = row.client_name || invoice.name;
+      return { ...invoice, name, email: row.client_email, description: row.description || invoice.description,
+        initials: name.split(/\s+/).filter(Boolean).map(part => part[0]).join('').slice(0, 2).toUpperCase() || 'AP' };
+    })];
+    historyPage = state.next ? { merchant, rows, details, after: state.next, coverage } : null;
+    const byId = new Map(rows.map(invoice => [invoice.invoiceId.toLowerCase(), invoice]));
+    let unindexed = false;
+    for (const saved of window.arusPayApi?.getInvoices() ?? []) {
+      if (!saved.onchainVerified || !saved.invoiceId || saved.merchant?.toLowerCase() !== merchant.toLowerCase()) continue;
+      const id = saved.invoiceId.toLowerCase();
+      const indexed = byId.get(id);
+      if ((!indexed && saved.createTxHash) || (indexed?.status === 'open' && saved.status === 'paid' && saved.paymentTxHash)) {
+        byId.set(id, saved);
+        unindexed = true;
+      }
+    }
+    const current = state.status === 'current' && !state.next && !unindexed;
+    if (current || state.coverageStarted || byId.size) {
+      const chronological = [...byId.values()].sort((a, b) =>
+        (b.createdAt ?? b.paidAt ?? '').localeCompare(a.createdAt ?? a.paidAt ?? ''));
+      window.arusPayApi?.replaceInvoices(chronological, current ? 'success' : 'partial');
+    } else {
+      window.arusPayApi?.setInvoiceSyncState(state.status === 'unavailable' ? 'error' : 'loading');
+    }
+    const rate = state.issue === 'rate-limited' ? 'Arc RPC is rate-limiting history reads. ' : '';
+    const message = current ? (rows.length ? `${rows.length} verified Arc invoice${rows.length === 1 ? '' : 's'}.` : 'No invoice events found for this wallet on Arc.')
+      : state.next ? 'Loading more verified Arc invoices. Totals are incomplete.'
+        : state.status === 'unavailable' ? 'Invoice history is unavailable. Sync will resume automatically.'
+          : state.status === 'stale' ? 'Showing saved Arc activity. History and totals may be stale.'
+            : state.coverageStarted || byId.size ? 'Showing verified Arc activity. Totals are incomplete while the index catches up.'
+              : 'Indexing finalized Arc invoice history. Totals will appear after sync completes.';
+    setInvoiceSyncStatus(rate + message + (current && !details ? ' Offchain details are unavailable.' : ''));
+    delay = state.next ? 2500 : state.status === 'current' ? 45_000 : state.issue ? 60_000 : 15_000;
+  } catch {
+    if (!active() || controller.signal.aborted) return;
+    const hasRows = Boolean(window.arusPayApi?.getInvoices().length);
+    window.arusPayApi?.setInvoiceSyncState(hasRows ? 'partial' : 'error');
+    setInvoiceSyncStatus(hasRows ? 'Arc invoice history could not refresh. Showing saved, potentially stale activity.'
+      : 'Arc invoice history could not load. Sync will resume when the index is available.');
+    delay = 60_000;
+  } finally {
+    if (historyController === controller) {
+      historyController = null;
+      if (active() && historyVisible()) historyTimer = setTimeout(() => void syncIndexedHistory(merchant, active), delay);
+    }
+  }
 }
+
 async function reconcileOnchainPayment({ merchant, invoiceId, amount, payer, transactionHash = null, receiptHint = null, error = null }) {
   const expectedAmount = BigInt(amount);
+  const identity = [merchant, invoiceId, expectedAmount, payer].join(':').toLowerCase();
+  if (!finalizedPayments.has(identity)) {
+    if (finalizedPayments.size >= 64) finalizedPayments.delete(finalizedPayments.keys().next().value);
+    finalizedPayments.set(identity, new Map());
+  }
+  const verifiedReceipts = finalizedPayments.get(identity);
   return reconcilePaymentAttempt({
+    verifiedReceipts,
     expected: {
       chainId: CHAIN_ID,
       contract: CONTRACT_ADDRESS,
@@ -506,15 +529,18 @@ async function reconcileOnchainPayment({ merchant, invoiceId, amount, payer, tra
     transactionHash,
     receiptHint,
     error,
-    readChainId: () => publicClient.getChainId(),
-    readInvoice: () => getOnchainInvoice(merchant, invoiceId),
+    readChainId: async () => {
+      await verifyInvoiceDeployment(publicClient, arcNetwork, { fresh: false });
+      return CHAIN_ID;
+    },
+    readInvoice: () => getOnchainInvoice(merchant, invoiceId, false),
     readReceipt: (hash) => publicClient.getTransactionReceipt({ hash }),
     readTransaction: (hash) => publicClient.getTransaction({ hash }),
     readFinalizedBlock: () => publicClient.getBlock({ blockTag: 'finalized' }),
     readBlock: (blockNumber) => publicClient.getBlock({ blockNumber }),
     readInvoiceAt: (blockNumber) => getOnchainInvoice(merchant, invoiceId, false, blockNumber),
     findPaymentLogs: () => getInvoicePaymentLogs(merchant, invoiceId),
-    findPendingTransactions: async () => {
+    findPendingTransactions: transactionHash ? undefined : async () => {
       const pendingBlock = await publicClient.getBlock({ blockTag: 'pending', includeTransactions: true });
       return pendingBlock.transactions.filter((transaction) => typeof transaction === 'object');
     },
@@ -533,8 +559,9 @@ function startPaymentReconciliationWatch({ merchant, invoiceId, amount = null, p
   }
   const watch = pollPaymentReconciliation({
     initialResult,
-    intervalMs: (attempt) => attempt < 5 ? 2000 : Math.min(30000, 2000 * (2 ** Math.floor((attempt - 5) / 4))),
+    intervalMs: (attempt, result) => arcPollDelay(attempt, result?.status === 'unavailable', 4000, 45_000),
     maxAttempts: 20,
+    canPoll: () => !document.hidden,
     shouldContinue: () => window.termulCurrentWalletAddress === watchUserId
       && Boolean(getUncertainPaymentAttempt(merchant, invoiceId)),
     reconcile: async () => {
@@ -602,148 +629,6 @@ function startPaymentReconciliationWatch({ merchant, invoiceId, amount = null, p
     }
   });
   paymentReconciliationWatchers.set(key, watch);
-}
-
-async function getMerchantEventLogs(eventName, merchant, latestBlock, scan, active) {
-  const event = invoiceAbi.find((item) => item.type === 'event' && item.name === eventName);
-  if (!event) throw new Error(`The ${eventName} event is not configured.`);
-  let range = LOG_BLOCK_RANGE;
-  while (scan.next <= latestBlock) {
-    const fromBlock = scan.next;
-    const toBlock = fromBlock + range - 1n < latestBlock
-      ? fromBlock + range - 1n
-      : latestBlock;
-    try {
-      const page = await readArc(() => publicClient.getLogs({ address: CONTRACT_ADDRESS,
-        event, strict: true, args: { merchant }, fromBlock, toBlock }), { active });
-      if (!active()) throw new Error('The wallet or sync request changed.');
-      scan.logs.push(...page);
-      scan.next = toBlock + 1n;
-    } catch (error) {
-      if (arcReadFailure(error) !== 'range' || range <= 1n) throw error;
-      range /= 2n;
-    }
-  }
-  return scan.logs.filter(log => log.blockNumber <= latestBlock);
-}
-
-async function verifyDashboardEvent(log, expected, payment, active) {
-  const hash = log.transactionHash;
-  const [tx, receipt, block] = await Promise.all([
-    readArc(() => publicClient.getTransaction({ hash }), { active }),
-    readArc(() => publicClient.getTransactionReceipt({ hash }), { active }),
-    readArc(() => publicClient.getBlock({ blockNumber: log.blockNumber }), { active }),
-  ]);
-  const match = payment ? matchesPaymentTransaction(tx, expected) : matchesInvoiceCreationTransaction(tx, expected);
-  if (!match || tx.hash !== hash || tx.blockNumber !== log.blockNumber || tx.blockHash !== log.blockHash
-    || receipt.status !== 'success' || receipt.transactionHash !== hash || receipt.blockNumber !== log.blockNumber
-    || receipt.blockHash !== log.blockHash || block.number !== log.blockNumber || block.hash !== log.blockHash
-    || !receipt.logs.some(item => !item.removed && item.transactionHash === hash && item.logIndex === log.logIndex
-      && item.address.toLowerCase() === CONTRACT_ADDRESS && item.data === log.data && item.topics.join() === log.topics.join())) {
-    throw new Error('Arc invoice receipt did not match the canonical transaction. Invoice totals were not updated.');
-  }
-  return new Date(Number(block.timestamp) * 1000).toISOString();
-}
-
-async function syncMerchantInvoices(merchantAddress, active) {
-  const merchant = getAddress(merchantAddress);
-  await verifyInvoiceDeployment(publicClient, arcNetwork);
-  const metadata = metadataApi.listInvoices(merchant).catch(() => null);
-  const { number: latestBlock, timestamp } = await readArc(() => publicClient.getBlock({ blockTag: 'finalized' }), { active });
-  if (!active()) throw new Error('The wallet or sync request changed.');
-  if (typeof latestBlock !== 'bigint' || latestBlock < CONTRACT_START_BLOCK) throw new Error('Arc finalized invoice history is unavailable.');
-  merchantScan ??= { created: { next: CONTRACT_START_BLOCK, logs: [] }, paid: { next: CONTRACT_START_BLOCK, logs: [] } };
-  const scan = merchantScan;
-  const createdLogs = await getMerchantEventLogs('InvoiceCreated', merchant, latestBlock, scan.created, active);
-  const paidLogs = await getMerchantEventLogs('InvoicePaid', merchant, latestBlock, scan.paid, active);
-  const result = await metadata;
-  const storedRows = Array.isArray(result?.invoices) ? result.invoices : [];
-  const paidByInvoice = new Map();
-  for (const log of paidLogs) {
-    const args = log.args;
-    if (!args?.invoiceId || log.removed || log.address?.toLowerCase() !== CONTRACT_ADDRESS
-      || !log.transactionHash || args.merchant?.toLowerCase() !== merchant.toLowerCase()) continue;
-    const key = args.invoiceId.toLowerCase();
-    if (paidByInvoice.has(key)) throw new Error('Arc returned duplicate payment events; invoice data was not updated.');
-    paidByInvoice.set(key, log);
-  }
-
-  const metadataById = new Map(storedRows
-    .filter((row) => row?.invoice_id && row.merchant_address?.toLowerCase() === merchant.toLowerCase()
-      && row.chain_id === CHAIN_ID && row.contract_address?.toLowerCase() === CONTRACT_ADDRESS)
-    .map((row) => {
-      const name = row.client_name || 'On-chain invoice';
-      return [row.invoice_id.toLowerCase(), {
-        id: `INV-${row.invoice_id.slice(2, 10).toUpperCase()}`,
-        invoiceId: row.invoice_id,
-        merchant,
-        name,
-        email: row.client_email || '',
-        description: row.description || 'On-chain invoice',
-        initials: name.split(/\s+/).filter(Boolean).map((part) => part[0]).join('').slice(0, 2).toUpperCase() || 'AP',
-      }];
-    }));
-  const previousById = new Map(metadataById);
-  for (const item of window.arusPayApi?.getInvoices() || []) {
-    if (!item.invoiceId || item.merchant?.toLowerCase() !== merchant.toLowerCase()) continue;
-    const key = item.invoiceId.toLowerCase();
-    previousById.set(key, { ...previousById.get(key), ...item });
-  }
-  const synced = [];
-  for (const createdLog of createdLogs) {
-    const created = createdLog.args;
-    if (!created?.invoiceId || createdLog.removed || createdLog.address?.toLowerCase() !== CONTRACT_ADDRESS
-      || !createdLog.transactionHash || created.merchant?.toLowerCase() !== merchant.toLowerCase()) continue;
-    const invoiceId = created.invoiceId;
-    const key = invoiceId.toLowerCase();
-    const known = previousById.get(key);
-    const invoice = await readArc(() => getOnchainInvoice(merchant, invoiceId, false, latestBlock), { active });
-    if (invoice.status === STATUS.none
-      || invoice.amount !== BigInt(created.amount)
-      || invoice.expiresAt !== BigInt(created.expiresAt)) {
-      throw new Error('Arc invoice event and current contract state do not match. Invoice data was not updated.');
-    }
-
-    const paymentLog = paidByInvoice.get(key);
-    if (invoice.status === STATUS.paid) {
-      if (!paymentLog || BigInt(paymentLog.args.amount) !== invoice.amount
-        || paymentLog.args.merchant?.toLowerCase() !== merchant.toLowerCase()) {
-        throw new Error('A paid invoice is missing its matching Arc payment event. Payment totals were not updated.');
-      }
-    } else if (paymentLog) {
-      throw new Error('Arc returned a payment event for an invoice that is not paid. Payment totals were not updated.');
-    }
-
-    const expected = { chainId: CHAIN_ID, contract: CONTRACT_ADDRESS, merchant, invoiceId, amount: invoice.amount, expiresAt: invoice.expiresAt, abi: invoiceAbi };
-    const createdAt = await verifyDashboardEvent(createdLog, expected, false, active);
-    const paidAt = paymentLog ? await verifyDashboardEvent(paymentLog, { ...expected, payer: paymentLog.args.payer }, true, active) : null;
-    const humanStatus = statusText(invoice.status, invoice.expiresAt, timestamp).toLowerCase();
-    synced.push({
-      ...known,
-      id: known?.id || `INV-${invoiceId.slice(2, 10).toUpperCase()}`,
-      invoiceId,
-      merchant,
-      amount: formatUnits(invoice.amount, 18),
-      amountBase: invoice.amount.toString(),
-      due: invoice.expiresAt === 0n || invoice.expiresAt > MAX_FORMATTED_TIMESTAMP
-        ? '' : new Date(Number(invoice.expiresAt) * 1000).toISOString().slice(0, 10),
-      name: known?.name || 'On-chain invoice',
-      description: known?.description || 'On-chain invoice',
-      initials: known?.initials || 'AP',
-      status: humanStatus,
-      createdAt: createdAt || known?.createdAt || null, createdBlockTime: createdAt,
-      createTxHash: createdLog.transactionHash,
-      explorerUrl: `${EXPLORER}/tx/${createdLog.transactionHash}`,
-      ...(paymentLog ? {
-        payer: paymentLog.args.payer,
-        paidAt: paidAt || known?.paidAt || null, paidBlockTime: paidAt,
-        paymentTxHash: paymentLog.transactionHash,
-        paymentExplorerUrl: `${EXPLORER}/tx/${paymentLog.transactionHash}`,
-      } : {}),
-      onchainVerified: true,
-    });
-  }
-  return { invoices: synced.reverse(), missingMetadata: !result };
 }
 
 async function estimateFee(functionName, args, account, value = 0n) {
@@ -857,7 +742,7 @@ async function createOnchainInvoice() {
         waitForReceipt: (hash) => {
           feedback.update('submitted', { referenceHash: hash });
           showPending('Transaction submitted. Waiting for confirmation on Arc Mainnet.');
-          return publicClient.waitForTransactionReceipt({ hash, timeout: 45000, pollingInterval: 1500 });
+          return publicClient.waitForTransactionReceipt({ hash, timeout: 45000, pollingInterval: 3500, retryCount: 0 });
         },
         reconcile,
       });
@@ -870,6 +755,7 @@ async function createOnchainInvoice() {
         outcome = await pollInvoiceCreationReconciliation({
           initialResult: outcome,
           maxAttempts: 30,
+          canPoll: () => !document.hidden,
           shouldContinue: () => sameWallet(wallet.selection, window.termulWallet?.getSelection()),
           reconcile: () => reconcile({
             transactionHash: attempt.transactionHash,
@@ -1269,7 +1155,7 @@ async function payInvoice(merchant, invoiceId, amount) {
             if (hash) feedback.update('submitted');
           },
         }),
-        waitForReceipt: (hash) => publicClient.waitForTransactionReceipt({ hash, timeout: 45000, pollingInterval: 1500 }),
+        waitForReceipt: (hash) => publicClient.waitForTransactionReceipt({ hash, timeout: 45000, pollingInterval: 3500, retryCount: 0 }),
         reconcile: ({ transactionHash, receiptHint, error }) => reconcileOnchainPayment({
           merchant,
           invoiceId,
@@ -1483,7 +1369,7 @@ function refreshArcDashboard(address = activeWalletAddress) {
 }
 
 async function readArcDashboard(address) {
-  clearTimeout(historyTimer);
+  stopHistory();
   if (!address || !canReadWalletDashboard() || activeWalletSelection?.chainId !== CHAIN_ID) {
     dashboardSyncRequest++;
     resetWalletBalances('Verify your wallet to read its balance.', 'Unavailable');
@@ -1497,12 +1383,11 @@ async function readArcDashboard(address) {
   activeWalletAddress = safeAddress;
   const request = ++dashboardSyncRequest;
   const active = () => request === dashboardSyncRequest && sameWallet(selection, window.termulWallet?.getSelection()) && canReadWalletDashboard();
-  const localIndex = import.meta.env.TERMUL_LOCAL_CIRCLE;
-  const readHistory = !localIndex || !$('#dashboard-view').classList.contains('hidden');
+  const readHistory = historyVisible();
   const refreshButton = $('#refresh-chain-sync');
   if (refreshButton) refreshButton.disabled = true;
   resetWalletBalances(`Reading ${networkName}…`, 'Loading…');
-  if (readHistory && (!localIndex || !window.arusPayApi?.getInvoices().length)) {
+  if (readHistory && !window.arusPayApi?.getInvoices().length) {
     setInvoiceSyncStatus(`Syncing invoice events from ${networkName}…`);
     window.arusPayApi?.setInvoiceSyncState('loading');
   }
@@ -1513,7 +1398,8 @@ async function readArcDashboard(address) {
   });
   const rpcRead = read => verifiedChain.then(() => readArc(read, { active }));
   const eurc = SWAP_TOKENS.EURC;
-  const [, , invoicesResult] = await Promise.allSettled([
+  if (readHistory) void syncIndexedHistory(safeAddress, active);
+  await Promise.allSettled([
     publishBalance(rpcRead(() => publicClient.getBalance({ address: safeAddress })), active, (value, message) => {
       if (value === null) return setNativeBalance(null, message);
       const [whole, fraction] = formatUsdc(value).split('.');
@@ -1523,27 +1409,8 @@ async function readArcDashboard(address) {
     publishBalance(rpcRead(() => publicClient.readContract({
       address: eurc.address, abi: erc20Abi, functionName: 'balanceOf', args: [safeAddress],
     })), active, (value, message) => setAssetBalance('EURC', value === null ? '—' : formatUnits(value, eurc.decimals), message)),
-    localIndex ? (readHistory ? syncLocalHistory(safeAddress, active) : null) : verifiedChain.then(() => syncMerchantInvoices(safeAddress, active)),
   ]);
   if (!active()) return;
-
-  if (invoicesResult.status === 'fulfilled' && !import.meta.env.TERMUL_LOCAL_CIRCLE) {
-    const { invoices: syncedInvoices, missingMetadata } = invoicesResult.value;
-    window.arusPayApi?.replaceInvoices(syncedInvoices);
-    const syncMessage = syncedInvoices.length
-      ? `${syncedInvoices.length} invoice${syncedInvoices.length === 1 ? '' : 's'} synced from ${networkName}.`
-      : `No invoice events found for this wallet on ${networkName}.`;
-    setInvoiceSyncStatus(missingMetadata
-      ? `${syncMessage} Offchain details are unavailable. Showing verified Arc records.`
-      : syncMessage);
-  } else if (invoicesResult.status === 'rejected') {
-    const error = invoicesResult.reason;
-    const message = error?.code === 'ARC_DEPLOYMENT_RPC' ? error.message : arcReadFailure(error)
-      ? describeArcReadFailure(error) : error?.shortMessage || error?.message || 'Arc invoice data could not be read.';
-    setInvoiceSyncStatus(`${message} Use Refresh to resume invoice sync.`, message);
-    window.arusPayApi?.setInvoiceSyncState(import.meta.env.TERMUL_LOCAL_CIRCLE && window.arusPayApi.getInvoices().length ? 'partial' : 'error');
-    if (import.meta.env.TERMUL_LOCAL_CIRCLE) scheduleLocalHistory(safeAddress, active);
-  }
 
   if (refreshButton) refreshButton.disabled = false;
 }
@@ -1559,12 +1426,29 @@ window.arusPayRefreshSync = async settledWallet => {
 };
 window.arusPayAveragePaymentTime = averagePaymentTime;
 if (window.arusPayApi) window.arusPayApi.clearPaymentAttemptCache = clearLocalPaymentAttemptCache;
+document.addEventListener('visibilitychange', () => {
+  if (!historyVisible()) stopHistory();
+  else if (activeWalletAddress && canReadWalletDashboard()) void refreshArcDashboard();
+});
+const dashboardView = $('#dashboard-view');
+let dashboardWasVisible = historyVisible();
+new window.MutationObserver(() => {
+  const visible = historyVisible();
+  if (!visible) stopHistory();
+  else if (!dashboardWasVisible && activeWalletAddress && canReadWalletDashboard() && activeWalletSelection?.chainId === CHAIN_ID) {
+    const request = dashboardSyncRequest;
+    const selection = activeWalletSelection;
+    void syncIndexedHistory(activeWalletAddress, () => request === dashboardSyncRequest
+      && sameWallet(selection, window.termulWallet?.getSelection()) && canReadWalletDashboard());
+  }
+  dashboardWasVisible = visible;
+}).observe(dashboardView, { attributes: true, attributeFilter: ['class'] });
 $('#refresh-chain-sync')?.addEventListener('click', () => {
   if (activeWalletAddress) void refreshArcDashboard(activeWalletAddress);
 });
 
 window.termulInvoiceWalletChanged = (selection) => {
-  if (!sameWallet(activeWalletSelection, selection)) { transactionDialog.clear(); merchantScan = null; dashboardSync = null; }
+  if (!sameWallet(activeWalletSelection, selection)) { transactionDialog.clear(); stopHistory(); historyPage = null; dashboardSync = null; }
   activeWalletSelection = selection;
   const address = selection?.address;
   activeWalletAddress = isAddress(address) && address.toLowerCase() !== zeroAddress ? getAddress(address) : null;

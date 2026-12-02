@@ -1,3 +1,4 @@
+import { createVisiblePoll } from './arc-poll.js';
 import { feePolicyChanged, loadFeePolicy, sameFeePolicy } from './fee-policy.js';
 import { TERMUL_FEE_LABEL } from './swap-fee.js';
 import { createElement as h, useEffect } from 'react';
@@ -11,6 +12,7 @@ import { EthereumProvider as SdkEthereumProvider } from '@lifi/sdk-provider-ethe
 import { createPublicClient, formatUnits, http } from 'viem';
 import { sendTransaction } from 'viem/actions';
 import { walletConfig } from './wallet-auth.js';
+import { publicArcClient } from './arc-client.js';
 import { arcNetwork } from './arc-network.js';
 import {
   exchangeChain, exchangeWidgetConfig, hashPattern, loadExchangeNetworks, matches, scanLink, transactionLink,
@@ -32,7 +34,7 @@ const stages = {
   failed: 'LI.FI reports a failed route. Check for a refund before trying again.',
   refunded: 'LI.FI reports that this route was refunded. Check LI.FI Scan for details.',
 };
-const pollStages = new Set(['submitted', 'source-confirmed', 'processing', 'failed', 'partial']);
+const pollStages = new Set(['submitted', 'source-confirmed', 'processing']);
 const finalStages = new Set(['completed', 'reverted', 'refunded', 'failed', 'partial']);
 const $ = selector => document.querySelector(selector);
 const amountText = (amount, token) => formatUnits(BigInt(amount), token.decimals) + ' ' + token.symbol;
@@ -66,6 +68,7 @@ export async function mountAnyToken({ root, active, status }) {
   const wallet = window.termulWallet;
   const clients = new Map();
   const chainClient = id => {
+    if (id === arcNetwork.id) return publicArcClient;
     if (!clients.has(id)) {
       const chain = exchangeChain(id);
       if (!chain) throw new Error('Unsupported network.');
@@ -87,10 +90,10 @@ export async function mountAnyToken({ root, active, status }) {
   let current;
   let checking = false;
   let running = false;
-  let pollTimer;
   let polls = 0;
   let shown = false;
 
+  let updateExchangePoll = () => {};
   const setStatus = message => { status.textContent = message; };
   const feeDisclosure = $('#exchange-termul-fee');
   let activePolicy;
@@ -107,6 +110,7 @@ export async function mountAnyToken({ root, active, status }) {
     label.prepend(icon);
   }
   const render = (record, stage = record?.stage) => {
+    updateExchangePoll();
     recovery.classList.toggle('hidden', !record);
     if (!record) return;
     $('#exchange-stage').textContent = stage === 'wallet' && record.kind === 'approval'
@@ -155,7 +159,7 @@ export async function mountAnyToken({ root, active, status }) {
 
   async function refresh(interactive = false) {
     if (!active() || checking || running || !current) return;
-    if (!interactive && (!pollStages.has(current.stage) || polls++ >= 30)) return;
+    if (!interactive && (document.hidden || !pollStages.has(current.stage) || polls++ >= 30)) return;
     const saved = current;
     const candidate = saved.hash || (interactive ? lookup.value.trim() : '');
     if (!hashPattern.test(candidate ?? '')) {
@@ -182,6 +186,7 @@ export async function mountAnyToken({ root, active, status }) {
       if (interactive || (finalStages.has(current.stage) && current.stage !== saved.stage)) popup(current);
     } catch {
       feedback.textContent = 'Could not check the exchange. Try again shortly.';
+      return false;
     } finally {
       checking = false;
       render(current);
@@ -338,17 +343,23 @@ export async function mountAnyToken({ root, active, status }) {
     if (active()) void refresh();
   }
 
+  const exchangePoll = createVisiblePoll({ visible: () => shown && active(),
+    pending: () => Boolean(current && pollStages.has(current.stage) && polls < 30),
+    run: () => refresh(), base: 15_000 });
+
+  updateExchangePoll = exchangePoll.update;
+
   function show(open) {
     if (shown === open) return;
     shown = open;
-    clearInterval(pollTimer);
+    exchangePoll.update();
     if (!open) return;
     polls = 0;
     walletChanged();
     void loadFeePolicy().then(policy => {
       if (shown && applyPolicy(policy)) setStatus('');
     }).catch(error => { if (shown) setStatus(error.message); });
-    pollTimer = setInterval(refresh, 15_000);
+    exchangePoll.update();
   }
   setStatus('');
   return { show, walletChanged };

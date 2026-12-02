@@ -1152,8 +1152,9 @@ async function runExistingBrowserChecks() {
   await page.waitForFunction(hash => window.arusPayApi.getInvoices().some(invoice => invoice.paymentTxHash === hash && invoice.status === 'paid'), hash);
   assert.equal(await page.locator('#wallet-balance').textContent(), '0.192443');
   assert.equal(await page.locator('#wallet-balance').getAttribute('title'), '0.192443614790130545 USDC');
-  assert.match(await page.locator('#invoice-sync-status').textContent(), /Showing verified Arc records/);
-  assert.equal(await page.locator('#paid-count').textContent(), '1');
+  if (await page.locator('#paid-count').textContent() !== '1') await page.locator('#refresh-chain-sync').click();
+  await page.waitForFunction(() => document.getElementById('paid-count').textContent === '1');
+  assert.match(await page.locator('#invoice-sync-status').textContent(), /1 verified Arc invoice/);
   assert.match(await page.locator('#received-total').textContent(), /0\.10/);
   assert.match(await page.locator('#payment-activity-empty').textContent(), /Payment confirmed/);
   assert.equal(await page.locator('#avg-payment-time').textContent(), '0 s');

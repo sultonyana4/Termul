@@ -1,7 +1,9 @@
 import { assertCurrentFeePolicy, loadFeePolicy } from './fee-policy.js';
 import { TERMUL_FEE_LABEL } from './swap-fee.js';
-import { createPublicClient, formatUnits, http } from 'viem';
-import { arcChain, arcNetwork } from './arc-network.js';
+import { createVisiblePoll } from './arc-poll.js';
+import { formatUnits } from 'viem';
+import { publicArcClient as client, displayArcClient } from './arc-client.js';
+import { arcNetwork } from './arc-network.js';
 import { sameWallet } from './wallet-provider.js';
 import { createTokenIcon, setTokenIcon } from './display-assets.js';
 import { arcTokenCatalog } from './circle-arc-tokens.js';
@@ -15,7 +17,6 @@ import {
 import { createSwapExecution, maxSwapAmount, readSwapBalances, reviewSwap, spendableAmount, swapLedger, swapTokenBalance, verifySwapRecord } from './swap-execution.js';
 import './swap.css';
 
-const client = createPublicClient({ chain: arcChain, transport: http(arcNetwork.rpcUrl) });
 const network = { name: arcNetwork.name, explorerUrl: arcNetwork.explorerUrl, explorerName: 'Arc Explorer' };
 const ledger = swapLedger({
   getItem: key => window.localStorage.getItem(key),
@@ -47,7 +48,6 @@ let visible = false;
 let busy = false;
 let checking = false;
 let pendingReview;
-let refreshTimer;
 let quoteExpiry;
 let history = null;
 let historyError = false;
@@ -60,8 +60,8 @@ let circleFeedback;
 const circleSteps = new Map();
 const progress = $('#circle-swap-progress');
 let circlePoll;
-let circleTimer;
 let circleStatusLoaded = false;
+let balanceFlight;
 const circleTerminal = attempt => ['verified', 'reverted', 'rejected', 'expired'].includes(attempt?.status);
 const recordAssets = record => record.assets ?? [ARC_ANY_SWAP_TOKENS[record.from], ARC_ANY_SWAP_TOKENS[record.to]];
 const samePair = record => {
@@ -352,23 +352,40 @@ function setHistory() {
   check.disabled = busy || checking;
 }
 
-async function refreshBalances() {
+async function refreshBalances(fresh = true) {
+  const selection = wallet.getSelection();
+  const key = [selection?.address, from.address, to.address, anyToken].join(':');
+  if (!visible || document.hidden || selection?.chainId !== arcNetwork.id) return;
+  if (balanceFlight?.key === key) {
+    if (!fresh || balanceFlight.fresh) return balanceFlight.promise;
+    await balanceFlight.promise;
+    if (!sameWallet(selection, wallet.getSelection())) return;
+  }
+  const request = { key, fresh, promise: readBalances(fresh) };
+  balanceFlight = request;
+  try { return await request.promise; }
+  finally { if (balanceFlight === request) balanceFlight = null; }
+}
+
+async function readBalances(fresh) {
   const generation = ++balanceRequest;
   const selection = wallet.getSelection();
   if (!visible || selection?.chainId !== arcNetwork.id) return;
   try {
-    const next = await readSwapBalances(client, selection.address, anyToken ? [from, to] : undefined);
-    if (generation === balanceRequest && sameWallet(selection, wallet.getSelection())) {
+    const next = await readSwapBalances(fresh ? client : displayArcClient, selection.address, anyToken ? [from, to] : undefined);
+    if (generation === balanceRequest && visible && !document.hidden && sameWallet(selection, wallet.getSelection())) {
       balances = next;
       balanceError = false;
       render();
     }
+    return true;
   } catch {
     if (generation === balanceRequest) {
       balances = null;
       balanceError = true;
       render();
     }
+    return false;
   }
 }
 
@@ -414,6 +431,7 @@ function applyCircleAttempt(attempt) {
   if (!attempt) return;
   const changed = circleAttempt?.attemptId !== attempt.attemptId || circleAttempt?.status !== attempt.status;
   circleAttempt = attempt;
+  circleStatusPoll.update();
   circleStatus = describeCircleSwap(attempt);
   const tracked = attempt.attemptId && attempt.attemptId === trackedCircleAttempt(wallet.getSelection());
   const applicable = Boolean(attempt.anyToken) === anyToken;
@@ -541,6 +559,7 @@ async function runCircleSwap(selection, { pending = false, resume } = {}) {
     circleReview = null;
     if (error.code === 'CIRCLE_PENDING' && (!circleAttempt || circleTerminal(circleAttempt))) {
       circleAttempt = { status: 'ambiguous' };
+      circleStatusPoll.update();
     } else if (!circleAttempt || circleTerminal(circleAttempt)) trackCircleAttempt(selection);
     for (const [step, state] of circleSteps) if (state === 'Review') circleSteps.set(step, 'Stopped');
     if (error.code === 'CIRCLE_PENDING' || error.status === 409) await refreshCircleSwap();
@@ -700,7 +719,7 @@ $('#swap-max').addEventListener('click', async () => {
 
 async function refreshCircleSwap() {
   const selection = wallet.getSelection();
-  if (circlePoll || selection?.type !== 'circle') return;
+  if (circlePoll || document.hidden || selection?.type !== 'circle') return;
   const poll = circlePoll = {};
   try {
     const attempt = await wallet.getCircleSwapStatus();
@@ -709,9 +728,16 @@ async function refreshCircleSwap() {
     applyCircleAttempt(attempt);
     render();
     if (!busy && continueCircleApproval(selection, attempt)) void runCircleSwap(selection, { resume: attempt });
-  } catch { /* Preserve pending state through a transient provider or RPC error. */ }
+  } catch { return false; }
   finally { if (circlePoll === poll) circlePoll = null; }
+  return true;
 }
+
+const balancePoll = createVisiblePoll({ visible: () => visible, pending: () => wallet.getSelection()?.chainId === arcNetwork.id,
+  run: () => refreshBalances(false), base: 30_000, max: 60_000 });
+const circleStatusPoll = createVisiblePoll({ visible: () => visible,
+  pending: () => wallet.getSelection()?.type === 'circle' && (!circleStatusLoaded || circleAttempt && !circleTerminal(circleAttempt)),
+  run: () => !busy ? refreshCircleSwap() : undefined, base: 8000 });
 
 window.termulSwapWalletChanged = () => {
   picker.close();
@@ -724,6 +750,8 @@ window.termulSwapWalletChanged = () => {
   circleFeedback = null;
   circleSteps.clear();
   if (visible) void refreshCircleSwap();
+  circleStatusPoll.update();
+  balancePoll.update();
   pendingReview = null;
   if (review.open) review.close();
   balances = null;
@@ -753,17 +781,10 @@ window.termulSwapViewChanged = (next, enableAnyToken = false) => {
   }
   if (visible === next && !modeChanged) return;
   visible = next;
-  clearInterval(refreshTimer);
-  clearInterval(circleTimer);
+  circleStatusPoll.update();
+  balancePoll.update();
   if (visible) {
     refreshHistory();
-    refreshTimer = setInterval(() => {
-      void refreshBalances();
-      if (!busy && !circleStatusLoaded) void refreshCircleSwap();
-    }, 20_000);
-    circleTimer = setInterval(() => {
-      if (!busy && circleAttempt && !circleTerminal(circleAttempt)) void refreshCircleSwap();
-    }, 6000);
     void refreshCircleSwap();
     void refreshBalances();
   }

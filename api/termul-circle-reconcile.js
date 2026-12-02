@@ -1,8 +1,9 @@
 import { timingSafeEqual } from 'node:crypto';
+import { lifiClients } from '../server/circle/lifi-networks.js';
 import { createCircleLifi } from '../server/circle/lifi.js';
 import { createCircleBridge } from '../server/circle/bridge.js';
 import { baseRpc } from '../server/circle/cctp.js';
-import { arcRpc } from '../experiments/circle-wallet-poc/arc.js';
+import { arcReconciliationRpc as arcRpc } from '../experiments/circle-wallet-poc/arc.js';
 import { createCircleStore } from '../server/circle/postgrest.js';
 import { reconcilePendingCircleAttempts } from '../server/circle/reconcile.js';
 
@@ -24,7 +25,7 @@ export default {
       const store = createCircleStore({ url, serviceKey });
       const attempts = await reconcilePendingCircleAttempts({ arc: arcRpc, journal: store.journal });
       if (process.env.TERMUL_CIRCLE_LIFI_RECONCILE === 'enabled') {
-        const results = await createCircleLifi({ store: store.lifi }).run();
+        const results = await createCircleLifi({ store: store.lifi, clients: { ...lifiClients, 5042: arcRpc } }).run();
         attempts.lifiChecked = results.length;
         attempts.lifiErrors = results.filter(r => r.status === 'rejected').length;
       }

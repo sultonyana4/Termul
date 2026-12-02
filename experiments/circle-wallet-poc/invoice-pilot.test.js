@@ -592,3 +592,12 @@ test('an unverified Circle hash remains a hint and does not block exact Arc reco
   assert.equal(attempt.verificationSource, 'arc-hash');
   assert.equal(f.sent.length, 1);
 });
+
+test('a reservation rejection without an unresolved attempt reports an accurate neutral failure', async t => {
+  const journal = { latest: async () => null, reserve: async () => false };
+  const f = fixture(t, { journal });
+  const pilot = f.create();
+  const review = await prepare(pilot, f.auth);
+  await assert.rejects(execute(pilot, f.auth, review), { code: 'CIRCLE_RESERVATION_REJECTED' });
+  assert.equal(f.sent.length, 0);
+});

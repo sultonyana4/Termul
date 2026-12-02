@@ -250,7 +250,7 @@ export function createSwapExecution({ client, wallet, ledger, deploymentCheck = 
         try {
           ledger.put(record);
           const receipt = await client.waitForTransactionReceipt({
-            hash: record.hash, confirmations: 1, checkReplacement: false, timeout: 40_000,
+            hash: record.hash, confirmations: 1, checkReplacement: false, timeout: 40_000, pollingInterval: 3500, retryCount: 0,
           });
           const outcome = await verifySwapRecord(client, record, receipt);
           if (outcome.status !== 'pending') ledger.put({ ...record, state: 'done' });

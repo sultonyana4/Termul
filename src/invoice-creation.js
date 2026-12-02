@@ -153,6 +153,7 @@ export async function pollInvoiceCreationReconciliation({
   intervalMs = (attempt) => attempt < 5 ? 2000 : Math.min(30000, 2000 * (2 ** Math.floor((attempt - 5) / 4))),
   maxAttempts = Number.POSITIVE_INFINITY,
   shouldContinue = () => true,
+  canPoll = () => true,
   onUpdate = () => {},
   sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
 }) {
@@ -164,6 +165,7 @@ export async function pollInvoiceCreationReconciliation({
     const delay = typeof intervalMs === 'function' ? intervalMs(attempt, result) : intervalMs;
     await sleep(delay);
     if (!shouldContinue()) break;
+    if (!canPoll()) { attempt--; continue; }
     try {
       result = await reconcile();
     } catch (error) {

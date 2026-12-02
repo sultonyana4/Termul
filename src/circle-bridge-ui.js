@@ -1,3 +1,4 @@
+import { createVisiblePoll } from './arc-poll.js';
 import { formatUnits, parseUnits } from 'viem';
 
 const panel = document.getElementById('circle-bridge');
@@ -9,7 +10,7 @@ const close = document.getElementById('circle-bridge-close');
 const refresh = document.getElementById('circle-bridge-refresh');
 const submit = form.querySelector('button');
 const pending = new Set(['submitting', 'source-pending', 'destination-pending']);
-let wallet, progress, timer, inFlight;
+let wallet, progress, inFlight;
 
 function render(operations = []) {
   if (progress && (pending.has(progress.status) || progress.status === 'ready')) {
@@ -64,11 +65,14 @@ async function run(action, value) {
       const history = await window.termulWallet.circleBridge('history');
       if (current === wallet) render(history.bridges ?? []);
     } else render();
+    needsLookup = Boolean(result.pending && !progress);
     if (result.pending && !progress) message.textContent = 'Waiting for the reserved bridge step. Check status before starting again.';
   } catch (error) {
     if (current === wallet && action !== 'poll') message.textContent = error.message;
+    return false;
   } finally {
     if (inFlight === controller) inFlight = null;
+    poll.update();
   }
 }
 
@@ -83,18 +87,19 @@ form.addEventListener('submit', event => {
 close.addEventListener('click', () => void run('close'));
 refresh.addEventListener('click', () => void run('status'));
 
+let needsLookup = false;
+const poll = createVisiblePoll({ visible: () => Boolean(wallet) && !panel.hidden,
+  pending: () => needsLookup || pending.has(progress?.status), run: () => run('poll'), base: 12_000 });
+
 export function showCircleBridge(visible) {
   const selected = visible ? window.termulWallet.getSelection() : undefined;
   panel.hidden = !visible;
   if (selected === wallet) return;
-  clearInterval(timer);
   wallet = selected;
   progress = undefined;
   inFlight = null;
   amount.value = '';
   render();
-  if (wallet) {
-    void run('poll');
-    timer = setInterval(() => { if (!document.hidden) void run('poll'); }, 12000);
-  }
+  if (wallet) needsLookup = true;
+  poll.update(true);
 }

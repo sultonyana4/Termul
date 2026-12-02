@@ -43,11 +43,14 @@ await verifyInvoiceDeployment(fixtureClient, fixtureNetwork);
 await assert.rejects(verifyInvoiceDeployment({ ...fixtureClient, getCode: async () => fixtureCode }, fixtureNetwork), /deployment block/);
 await assert.rejects(verifyInvoiceDeployment(fixtureClient, arcNetwork), /runtime bytecode/);
 let historicalReads = 0;
-await verifyInvoiceDeployment({ ...fixtureClient, async getCode(args) {
-  if (args.blockNumber === block && ++historicalReads === 1) throw Object.assign(new Error('temporary fixture limit'), { status: 429 });
+await assert.rejects(verifyInvoiceDeployment({ ...fixtureClient, async getCode(args) {
+  if (args.blockNumber === block) {
+    historicalReads++;
+    throw Object.assign(new Error('temporary fixture limit'), { status: 429 });
+  }
   return fixtureClient.getCode(args);
-} }, fixtureNetwork);
-assert.equal(historicalReads, 2);
+} }, fixtureNetwork), { code: 'ARC_DEPLOYMENT_RPC' });
+assert.equal(historicalReads, 1);
 await assert.rejects(verifyInvoiceDeployment({ ...fixtureClient, async getCode(args) {
   if (args.blockNumber === block - 1n) throw new Error('synthetic archive unavailable');
   return fixtureClient.getCode(args);
@@ -80,12 +83,12 @@ async function runFrontend(options, exercise) {
   const { outputFiles } = await build({
     entryPoints: ['src/arc-invoices.js'], absWorkingDir: new URL('..', import.meta.url).pathname,
     bundle: true, write: false, platform: 'node', packages: 'external', format: 'cjs',
-    define: { 'import.meta.env': JSON.stringify(env) },
+    define: { 'import.meta.env': JSON.stringify({ PROD: true, ...env }) },
     plugins: [{ name: 'fixture-runtime', setup(build) {
       build.onLoad({ filter: /termul-mainnet\.js$/ }, () => ({ contents: source.replace(arcNetwork.runtimeHash, fixtureNetwork.runtimeHash) }));
     } }],
   });
-  const { window } = new JSDOM(html, { url: 'https://termul.xyz/?' + params, runScripts: 'outside-only' });
+  const { window } = new JSDOM(html, { url: 'https://termul.xyz/?' + params, runScripts: 'outside-only', pretendToBeVisual: true });
   globalThis.window = window;
   globalThis.document = window.document;
   const dialog = window.document.getElementById('transaction-dialog');
@@ -161,8 +164,11 @@ async function runFrontend(options, exercise) {
   }
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (input, init) => {
-    const request = input instanceof Request ? input : new Request(input, init);
-    assert.equal(request.url, 'https://rpc.mainnet.arc.io/');
+    const request = input instanceof Request ? input : new Request(new URL(input, window.location.origin), init);
+    if (new URL(request.url).pathname === '/api/termul-arc-history') {
+      return Response.json({ status: 'current', coverageStarted: true, invoices: [] });
+    }
+    assert.equal(request.url, 'https://termul.xyz/api/termul-arc-rpc');
     const body = await request.json();
     rpcMethods.push(body.method);
     if (paid && body.method === 'eth_getTransactionReceipt') await beforeReceipt?.();
@@ -192,6 +198,8 @@ async function runFrontend(options, exercise) {
     });
   } finally {
     await new Promise(resolve => setTimeout(resolve, 25));
+    Object.defineProperty(window.document, 'hidden', { value: true });
+    window.document.dispatchEvent(new window.Event('visibilitychange'));
     window.close();
     globalThis.fetch = originalFetch;
     delete globalThis.window;
@@ -311,8 +319,9 @@ await runFrontend({ onWalletSend: async () => {
 
 await runFrontend({ createInvoice: true, params: new URLSearchParams() }, async ({ $, connect, window, walletMethods }) => {
   connect();
-  window.navigate('create');
+  window.navigate('dashboard');
   await waitFor(() => /No invoice events found/.test($('#invoice-sync-status').textContent));
+  window.navigate('create');
   $('#client-name').value = 'Test client';
   $('#client-email').value = 'test@example.invalid';
   $('#due-date').value = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);

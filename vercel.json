@@ -1,5 +1,8 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "api/termul-arc-history.js": { "maxDuration": 65 }
+  },
   "headers": [
     {
       "source": "/termul-fee-policy.json",

@@ -1,3 +1,4 @@
+import { createVisiblePoll } from './arc-poll.js';
 import { formatUnits, numberToHex } from 'viem';
 import { arcNetwork } from './arc-network.js';
 import { withdrawalCall, withdrawalScale } from './withdrawal-fee.js';
@@ -26,7 +27,8 @@ let routerFeeRequested = false;
 let selected, review, generation = 0, submitting = false, checking = false;
 const announced = new Set();
 const circleAttempts = new Set();
-let circlePoll, circlePollUntil = 0;
+let pendingHistory = false;
+let recoveryOffset = 0;
 const active = phase => ['awaiting', 'uncertain', 'pending'].includes(phase);
 const labels = { awaiting: 'Awaiting authorization or submission', uncertain: 'Submission uncertain', pending: 'Pending confirmation',
   confirmed: 'Confirmed on Arc', failed: 'Transaction reverted', cancelled: 'Authorization cancelled or expired' };
@@ -127,7 +129,6 @@ function drawHistory(rows, wallet) {
 async function refresh({ reconcile = true, recover = false } = {}) {
   const wallet = selected;
   if (!current(wallet) || checking) return;
-  clearTimeout(circlePoll);
   checking = true;
   historyRefresh.disabled = true;
   try {
@@ -136,15 +137,23 @@ async function refresh({ reconcile = true, recover = false } = {}) {
     if (wallet.type === 'circle') {
       for (const row of records) if (active(row.phase)) circleAttempts.add(row.id);
     }
-    if (reconcile) records = await Promise.all(records.map(async row => {
-      if (!active(row.phase)) return row;
-      try {
-        return (await api(wallet, { action: 'status', id: row.id, ...(recover && wallet.type === 'circle' && { recover: true }) })).record;
-      } catch (error) {
-        if (recover && wallet.type === 'circle') throw error;
-        return row;
-      }
-    }));
+    let lookupFailed = false;
+    if (reconcile) {
+      const candidates = records.filter(row => active(row.phase));
+      const count = Math.min(candidates.length, 3);
+      const batch = new Set(Array.from({ length: count }, (_, offset) => candidates[(recoveryOffset + offset) % candidates.length].id));
+      recoveryOffset = candidates.length ? (recoveryOffset + count) % candidates.length : 0;
+      records = await Promise.all(records.map(async row => {
+        if (!batch.has(row.id)) return row;
+        try {
+          return (await api(wallet, { action: 'status', id: row.id, ...(recover && wallet.type === 'circle' && { recover: true }) })).record;
+        } catch (error) {
+          if (recover && wallet.type === 'circle') throw error;
+          lookupFailed = true;
+          return row;
+        }
+      }));
+    }
     if (!current(wallet)) return;
     historyStatus.textContent = records.length ? '' : 'No withdrawals yet.';
     drawHistory(records, wallet);
@@ -161,23 +170,20 @@ async function refresh({ reconcile = true, recover = false } = {}) {
           successTitle: 'Withdrawal Successful', assets: ['USDC'] });
         receipt.update('confirmed', { verifiedHash: confirmed.hash, message: 'Your withdrawal was confirmed on Arc.' });
       }
-      const pending = records.some(row => active(row.phase));
       for (const row of records) if (!active(row.phase)) circleAttempts.delete(row.id);
-      // Circle can return from approval before Arc finality. Check for the receipt while the dashboard is open.
-      if (!pending) circlePollUntil = 0;
-      else {
-        circlePollUntil ||= Date.now() + 60_000;
-        if (Date.now() < circlePollUntil) circlePoll = setTimeout(() => void refresh(), 8_000);
-      }
     }
+    pendingHistory = records.some(row => active(row.phase));
+    return !lookupFailed;
   } catch (error) {
     if (current(wallet)) {
       historyStatus.textContent = error.message;
       button.disabled = true;
     }
+    return false;
   } finally {
     checking = false;
     historyRefresh.disabled = false;
+    withdrawalPoll.update();
     if (selected && !current(wallet)) void refresh();
   }
 }
@@ -301,13 +307,17 @@ sendButton.addEventListener('click', () => void authorizeWithdrawal());
 historyRefresh.addEventListener('click', () => void refresh({ recover: true }));
 dialog.addEventListener('close', () => { if (!submitting) clearReview(); });
 
+const withdrawalPoll = createVisiblePoll({ visible: () => Boolean(selected) && !historyPanel.hidden,
+  pending: () => pendingHistory, run: () => refresh(), base: 8000 });
+
 window.termulWithdrawals = {
   sync(visible) {
     const wallet = visible ? window.termulWallet?.getSelection() : undefined;
     if ((!wallet && !selected) || sameWallet(wallet, selected)) return;
     selected = wallet;
-    clearTimeout(circlePoll);
-    circlePollUntil = 0;
+    pendingHistory = false;
+    recoveryOffset = 0;
+    withdrawalPoll.update();
     circleAttempts.clear();
     transactions.clear(popupScope);
     clearReview();

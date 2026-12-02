@@ -68,7 +68,7 @@ export function createInvoicePilot({ circle, arc, enabled = false, paymentEnable
     return deployment;
   }
 
-  async function checkPreflight({ wallet, userToken, intent, data }) {
+  async function checkPreflight({ wallet, userToken, intent, data, invoice, head }) {
     async function rpc(label, request) {
       try { return await readArc(request); }
       catch (error) {
@@ -76,13 +76,13 @@ export function createInvoicePilot({ circle, arc, enabled = false, paymentEnable
         throw error;
       }
     }
-    const block = await rpc('the current block', () => arc.getBlock({ blockTag: 'latest', includeTransactions: false }));
+    const block = head ?? await rpc('the current block', () => arc.getBlock({ blockTag: 'latest', includeTransactions: false }));
     const isPayment = intent.kind === 'payment';
     const value = isPayment ? BigInt(intent.amountBase) : 0n;
     if (BigInt(intent.expiresAt) !== 0n && BigInt(intent.expiresAt) <= block.timestamp + (isPayment ? 0n : 120n)) {
       throw new PilotError(409, 'The invoice expired or its expiry is too close.');
     }
-    const current = await rpc('the invoice', () => readInvoice(intent.merchant, intent.invoiceId));
+    const current = invoice ?? await rpc('the invoice', () => readInvoice(intent.merchant, intent.invoiceId));
     if (isPayment) {
       if (current.status !== 1 || current.merchant.toLowerCase() !== intent.merchant.toLowerCase()
         || current.amount !== value || current.expiresAt !== BigInt(intent.expiresAt)) {
@@ -157,14 +157,14 @@ export function createInvoicePilot({ circle, arc, enabled = false, paymentEnable
       authorize();
       await assertUnresolvedFree(wallet);
       const deployment = await verifyContext(wallet);
-      let intent;
+      let intent, invoice, head;
       if (kind === 'payment') {
         if (!isHash(targetId) || typeof targetMerchant !== 'string' || !isAddress(targetMerchant)) {
           throw new PilotError(400, 'Enter a valid merchant and invoice ID.');
         }
         const merchant = getAddress(targetMerchant);
         const invoiceId = targetId.toLowerCase();
-        const current = await readInvoice(merchant, invoiceId);
+        const current = invoice = await readInvoice(merchant, invoiceId);
         if (current.status !== 1 || current.amount <= 0n || current.merchant.toLowerCase() !== merchant.toLowerCase()) {
           throw new PilotError(409, 'The invoice is not open for payment.');
         }
@@ -179,14 +179,14 @@ export function createInvoicePilot({ circle, arc, enabled = false, paymentEnable
         intent = { kind, invoiceId: targetId.toLowerCase(), merchant: wallet.address,
           amountBase: requestedAmount, expiresAt: requestedExpiry };
       } else if (kind === 'creation') {
-        const block = await arc.getBlock({ blockTag: 'latest', includeTransactions: false });
+        const block = head = await arc.getBlock({ blockTag: 'latest', includeTransactions: false });
         intent = { kind, invoiceId: `0x${randomBytes(32).toString('hex')}`, merchant: wallet.address,
           amountBase: String(invoiceAmount), expiresAt: String(block.timestamp + invoiceLifetime) };
       } else {
         throw new PilotError(403, 'Managed invoice creation is unavailable.');
       }
       const data = calldata(intent);
-      const fees = reviewedFeeLimits(await checkPreflight({ wallet, userToken, intent, data }));
+      const fees = reviewedFeeLimits(await checkPreflight({ wallet, userToken, intent, data, invoice, head }));
       authorize();
       const reviewId = randomUUID();
       const reviewExpiresAt = now() + reviewLifetime;
@@ -263,7 +263,10 @@ export function createInvoicePilot({ circle, arc, enabled = false, paymentEnable
         priorityFeePerGas: String(tip), idempotencyKey: randomUUID(),
         challengeId: null, transactionId: null, transactionHash: null, status: 'requesting', createdAt: new Date(now()).toISOString(),
       };
-      if (!await journal.reserve(record, { owner, reviewId, sessionHash })) throw new PilotError(409, 'An unresolved pilot attempt already exists.');
+      if (!await journal.reserve(record, { owner, reviewId, sessionHash })) {
+        await assertUnresolvedFree(wallet);
+        throw new PilotError(409, 'Could not reserve this invoice request. Verify your wallet and start a new review.', 'CIRCLE_RESERVATION_REJECTED');
+      }
       review = null;
       try {
         await revalidate();

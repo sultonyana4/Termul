@@ -1,5 +1,6 @@
 import { connect, createConfig, disconnect, getConnection, reconnect, watchConnection } from '@wagmi/core';
 import { getAddress, http } from 'viem';
+import { browserArcTransport } from './arc-client.js';
 import { arcChain, arcNetwork } from './arc-network.js';
 import { discoverInjectedWallets, injectedConnector } from './injected-wallets.js';
 import { exchangeChains } from './any-token-networks.js';
@@ -13,7 +14,7 @@ import { ARC_ANY_SWAP_TOKENS } from './swap-quote.js';
 
 export const walletConfig = createConfig({
   chains: exchangeChains,
-  transports: Object.fromEntries(exchangeChains.map(chain => [chain.id, http(chain.rpcUrls.default.http[0])])),
+  transports: Object.fromEntries(exchangeChains.map(chain => [chain.id, chain.id === arcChain.id ? browserArcTransport : http(chain.rpcUrls.default.http[0])])),
   multiInjectedProviderDiscovery: false,
   storage: null,
 });

@@ -1,19 +1,10 @@
 import { chmodSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { decodeEventLog, decodeFunctionData, formatLog, formatUnits, numberToHex, parseAbi, toEventSelector } from 'viem';
 import { TERMUL_MAINNET } from '../../supabase/functions/_shared/termul-mainnet.js';
 import { arcReadFailure, deploymentKey, readArc, setArcDeploymentStore } from '../../src/arc-read.js';
-import { invoiceAbi, verifyManagedDeployment } from './managed-preflight.js';
-
-const abi = [...invoiceAbi, ...parseAbi([
-  'function cancelInvoice(address merchant, bytes32 invoiceId)',
-  'event InvoiceCancelled(bytes32 indexed invoiceId, address indexed merchant)',
-])];
-const events = abi.filter(item => item.type === 'event');
-const topics = events.map(toEventSelector);
-const same = (a, b) => typeof a === 'string' && typeof b === 'string' && a.toLowerCase() === b.toLowerCase();
-const stamp = value => new Date(Number(value) * 1000).toISOString();
+import { verifyManagedDeployment } from './managed-preflight.js';
+import { applyEvidence, arcInvoiceEvidence, displayInvoiceEvidence } from './arc-invoice-evidence.js';
 
 export function openArcIndex(path, arc, { criticalClient = arc, network = TERMUL_MAINNET } = {}) {
   const identity = deploymentKey(network);
@@ -51,63 +42,12 @@ export function openArcIndex(path, arc, { criticalClient = arc, network = TERMUL
   let target, targetAt = 0, pending, issue, afterError = 0, range = 9999;
   const endpointError = error => arcReadFailure(error) === 'rate-limit' || /rate-limiting/.test(error?.message)
     ? 'rate-limited' : 'unavailable';
-  const read = request => readArc(request, { delay: 1200 });
+  const read = request => readArc(request);
 
-  async function proof(log) {
-    const { eventName, args } = decodeEventLog({ abi: events, data: log.data, topics: log.topics, strict: true });
-    const { invoiceId, merchant } = args;
-    const hash = log.transactionHash;
-    const tx = await read(() => arc.getTransaction({ hash }));
-    const receipt = await read(() => arc.getTransactionReceipt({ hash }));
-    const block = await read(() => arc.getBlock({ blockNumber: log.blockNumber }));
-    const { functionName, args: input } = decodeFunctionData({ abi, data: tx.input });
-    const kind = eventName === 'InvoiceCreated' ? 'create' : eventName === 'InvoicePaid' ? 'pay' : 'cancel';
-    const expectedFn = kind === 'create' ? 'createInvoice' : kind === 'pay' ? 'payInvoice' : 'cancelInvoice';
-    const identityMatches = kind === 'create' ? same(tx.from, merchant) && input[0] === invoiceId &&
-      input[1] === args.amount && input[2] === args.expiresAt : same(input[0], merchant) && input[1] === invoiceId
-        && same(tx.from, kind === 'pay' ? args.payer : merchant);
-    if (!same(log.address, network.contractAddress) || log.removed || functionName !== expectedFn || !identityMatches
-      || tx.hash !== hash || tx.chainId !== network.id || !same(tx.to, network.contractAddress)
-      || tx.value !== (kind === 'pay' ? args.amount : 0n) || tx.blockNumber !== log.blockNumber
-      || tx.blockHash !== log.blockHash || receipt.blockHash !== log.blockHash || receipt.blockNumber !== log.blockNumber
-      || block.number !== log.blockNumber || block.hash !== log.blockHash || receipt.status !== 'success'
-      || receipt.transactionHash !== hash || !receipt.logs.some(item => !item.removed && item.transactionHash === hash
-        && same(item.address, log.address) && item.logIndex === log.logIndex && item.data === log.data && item.topics.join() === log.topics.join())) {
-      throw new Error('Arc history receipt does not match its finalized transaction.');
-    }
-    const state = await read(() => arc.readContract({ address: network.contractAddress, abi, functionName: 'getInvoice',
-      args: [merchant, invoiceId], blockNumber: log.blockNumber }));
-    if (!same(state.merchant, merchant) || state.amount <= 0n
-      || (kind === 'create' && (state.amount !== args.amount || state.expiresAt !== args.expiresAt || ![1, 2, 3].includes(state.status)))
-      || (kind === 'pay' && (state.status !== 2 || state.amount !== args.amount)) || (kind === 'cancel' && state.status !== 3)) {
-      throw new Error('Finalized Arc invoice state does not match the event.');
-    }
-    return { kind, merchant: merchant.toLowerCase(), invoiceId, hash, block: Number(log.blockNumber),
-      amountBase: String(state.amount), expiresAt: String(state.expiresAt), at: stamp(block.timestamp), payer: args.payer };
-  }
-
-  function applyEvidence(row, event) {
-    const { kind, merchant, invoiceId, amountBase, expiresAt, at, hash, payer } = event;
-    const base = row ?? { invoiceId, merchant, amountBase, expiresAt, createdAt: null };
-    if (kind === 'create') return { ...base, state: 'open', createdAt: at, createTxHash: hash };
-    if (kind === 'pay') return { ...base, state: 'paid', paidAt: at, paymentTxHash: hash, payer };
-    return { ...base, state: 'cancelled' };
-  }
-
+  const evidence = arcInvoiceEvidence(arc, network, read);
   async function readEvidence(from, to) {
-    const raw = await read(() => arc.request({ method: 'eth_getLogs', params: [{
-      address: network.contractAddress, topics: [topics], fromBlock: numberToHex(from), toBlock: numberToHex(to),
-    }] }));
-    const seen = new Set();
     const records = [];
-    const logs = raw.map(item => formatLog(item)).sort((a,b) => Number(a.blockNumber - b.blockNumber) || a.logIndex - b.logIndex);
-    for (const log of logs) {
-      if (log.blockNumber < BigInt(from) || log.blockNumber > BigInt(to) || !Number.isSafeInteger(log.logIndex)) throw new Error('Unexpected Arc log range.');
-      const key = [log.blockHash, log.transactionHash, log.logIndex].join(':');
-      if (seen.has(key)) continue;
-      seen.add(key);
-      records.push(await proof(log));
-    }
+    for (const log of await evidence.readLogs(from, to)) records.push(await evidence.proof(log));
     return records;
   }
 
@@ -139,7 +79,7 @@ export function openArcIndex(path, arc, { criticalClient = arc, network = TERMUL
         const head = await read(() => arc.getBlock({ blockTag: 'finalized' }));
         if (typeof head.number !== 'bigint' || head.number < network.deploymentBlock) throw new Error('Invalid finalized Arc head.');
         target = Number(head.number); targetAt = Date.now();
-        for (let step = 0; step < pages && cursor() <= target;) {
+        for (let step = 0, attempts = 0; step < pages && attempts < pages + 4 && cursor() <= target; attempts++) {
           const from = cursor();
           const recent = tail();
           try {
@@ -180,17 +120,7 @@ export function openArcIndex(path, arc, { criticalClient = arc, network = TERMUL
     for (const event of recentEvents(recent, next)) if (event.merchant === owner) rows.set(event.invoiceId, applyEvidence(rows.get(event.invoiceId), event));
     return { status, issue, throughBlock: next - 1, targetBlock: target, coverageStarted: next > start || Boolean(recent),
       ...(recent && next < recent.from_block && { recentFromBlock: recent.from_block, recentThroughBlock: recent.to_block }),
-      invoices: [...rows.values()].sort((a,b) => (b.paidAt ?? b.createdAt ?? '').localeCompare(a.paidAt ?? a.createdAt ?? '')).map(row => {
-          const expired = row.state === 'open' && row.expiresAt !== '0' && BigInt(row.expiresAt) <= BigInt(Math.floor(Date.now() / 1000));
-          return { ...row, amount: formatUnits(BigInt(row.amountBase), 18), status: expired ? 'expired' : row.state,
-            createdBlockTime: row.createdAt, paidBlockTime: row.paidAt,
-            due: row.expiresAt === '0' || BigInt(row.expiresAt) > 253402300799n ? '' : stamp(row.expiresAt).slice(0, 10),
-            id: 'INV-' + row.invoiceId.slice(2, 10).toUpperCase(), name: 'On-chain invoice', description: 'On-chain invoice',
-            initials: 'AP', onchainVerified: true,
-            ...(row.createTxHash && { explorerUrl: network.explorerUrl + '/tx/' + row.createTxHash }),
-            ...(row.paymentTxHash && { paymentExplorerUrl: network.explorerUrl + '/tx/' + row.paymentTxHash }),
-          };
-        }),
+      invoices: [...rows.values()].sort((a,b) => (b.paidAt ?? b.createdAt ?? '').localeCompare(a.paidAt ?? a.createdAt ?? '')).map(row => displayInvoiceEvidence(row, network)),
     };
   }
 

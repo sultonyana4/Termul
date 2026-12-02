@@ -55,6 +55,10 @@ The selector intersects Termul’s production mainnet allowlist with LI.FI’s l
 
 The most recent exchange is kept in the current browser profile for each wallet. Reopen **Any Token** with that wallet and use **Check status** or **View receipt**. If the wallet response was ambiguous, paste the hash from wallet activity to verify it against the stored request. Source confirmation is followed by a separate settlement check. The receipt uses independently verified ERC-20 balance movements from transaction logs where available. Native destination amounts depend on LI.FI’s settlement data and a successful destination receipt. Refunds, partial routes and unverified transfers have separate states. [LI.FI transfer status](https://docs.li.fi/api-reference/check-the-status-of-a-cross-chain-transfer)
 
+### Arc RPC and invoice history
+
+The browser uses Termul's restricted Arc read API on the production origin. See the [Arc RPC and invoice history runbook](docs/arc-rpc.md) for private provider settings, the shared history worker, and rollout and rollback steps.
+
 ### Swap fee releases
 
 A release requires the existing public `VITE_TERMUL_WALLET_API_URL` used for wallet authentication and invoice metadata. Use that exact endpoint for both the build and `npm run verify:release`. The verifier checks that it is present in the output. Keep keys and credentials out of these build variables.

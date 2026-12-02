@@ -1,3 +1,4 @@
+import { createVisiblePoll } from './arc-poll.js';
 import { formatUnits, parseUnits } from 'viem';
 import { circleLifiNetworks, circleLifiPairs } from './circle-lifi-routes.js';
 import { transactionLink } from './any-token-networks.js';
@@ -9,7 +10,7 @@ const from = element('from'), to = element('to'), amount = element('amount');
 const message = element('status'), entries = element('history'), close = element('close');
 const submit = form.querySelector('button');
 const pending = ['submitting','source-pending','destination-pending'];
-let wallet, progress, timer, active, history = [];
+let wallet, progress, active, history = [];
 
 const option = id => new Option(circleLifiNetworks[id], id);
 from.replaceChildren(...[...new Set(Object.keys(circleLifiPairs).map(pair => pair.split(':')[0]))].map(option));
@@ -84,11 +85,14 @@ async function run(action, input) {
     if (current !== wallet) return;
     if (data) progress = data.route;
     render();
+    needsLookup = Boolean(result.pending && !progress);
     if (result.pending && !progress) message.textContent = 'Waiting for evidence of the reserved step.';
   } catch (error) {
     if (current === wallet && action !== 'poll') message.textContent = error.message;
+    return false;
   } finally {
     if (active === operation) active = undefined;
+    poll.update();
   }
 }
 
@@ -103,18 +107,19 @@ form.addEventListener('submit', event => {
 close.addEventListener('click', () => void run('close'));
 element('refresh').addEventListener('click', () => void run('status'));
 
+let needsLookup = false;
+const poll = createVisiblePoll({ visible: () => Boolean(wallet) && !panel.hidden,
+  pending: () => needsLookup || pending.includes(progress?.status), run: () => run('poll'), base: 12_000 });
+
 export function showCircleLifi(visible) {
   const selected = visible ? window.termulWallet.getSelection() : undefined;
   panel.hidden = !visible;
   if (selected === wallet) return;
-  clearInterval(timer);
   wallet = selected;
   progress = active = undefined;
   history = [];
   amount.value = '';
   render();
-  if (wallet) {
-    void run('poll');
-    timer = setInterval(() => { if (!document.hidden) void run('poll'); }, 12000);
-  }
+  if (wallet) needsLookup = true;
+  poll.update(true);
 }

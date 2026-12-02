@@ -30,9 +30,9 @@ export function resolveArcNetwork(env = {}) {
   });
 }
 
-export async function verifyInvoiceDeployment(client, network) {
+export async function verifyInvoiceDeployment(client, network, options) {
   if (network.error) throw new Error(network.error);
-  const status = await checkArcDeployment(client, network, code => /^0x(?:[0-9a-f]{2})+$/i.test(code ?? '') ? keccak256(code) : null);
+  const status = await checkArcDeployment(client, network, code => /^0x(?:[0-9a-f]{2})+$/i.test(code ?? '') ? keccak256(code) : null, options);
   if (status === 'wrong-chain') throw new Error('The RPC returned the wrong Arc Mainnet chain ID.');
   if (status === 'current-mismatch') throw new Error('The latest TermulInvoices runtime bytecode does not match the verified deployment.');
   if (status !== 'verified') throw new Error('TermulInvoices bytecode does not match the verified deployment block.');

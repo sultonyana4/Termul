@@ -43,9 +43,9 @@ export function reviewedInvoiceCalls(sender) {
   });
 }
 
-export async function verifyManagedDeployment(arc, network = TERMUL_MAINNET) {
+export async function verifyManagedDeployment(arc, network = TERMUL_MAINNET, options) {
   const { id: chainId, contractAddress: address } = network;
-  const status = await checkArcDeployment(arc, network, code => /^0x(?:[0-9a-f]{2})+$/i.test(code ?? '') ? keccak256(code) : null);
+  const status = await checkArcDeployment(arc, network, code => /^0x(?:[0-9a-f]{2})+$/i.test(code ?? '') ? keccak256(code) : null, options);
   if (status === 'wrong-chain') return { status };
   if (status !== 'verified') return { status: 'runtime-mismatch', chainId, address };
   return { status: 'verified', chainId, address, runtimeHash: network.runtimeHash,

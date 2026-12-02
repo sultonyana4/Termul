@@ -1,10 +1,11 @@
-import { createPublicClient, decodeEventLog, http, keccak256, parseAbi, recoverMessageAddress } from "npm:viem@2.57.17";
+import { createPublicClient, decodeEventLog, custom, keccak256, parseAbi, recoverMessageAddress } from "npm:viem@2.57.17";
 import { createSiweMessage, parseSiweMessage } from "npm:viem@2.57.17/siwe";
 import { TERMUL_MAINNET as network } from "../_shared/termul-mainnet.js";
+import { arcTransport, createServerArcRpc } from "../_shared/arc-rpc.js";
 import { walletApi } from "./api.js";
 import { createEOAVerifier } from "./verification.js";
 
-const arc = createPublicClient({ transport: http(network.rpcUrl, { timeout: 8_000, retryCount: 0 }) });
+const arc = createPublicClient({ transport: arcTransport(custom, createServerArcRpc(Deno.env.get("TERMUL_ALCHEMY_RPC_URL"))), cacheTime: 0 });
 const invoiceEvent = parseAbi(["event InvoiceCreated(bytes32 indexed invoiceId, address indexed merchant, uint256 amount, uint64 expiresAt)"]);
 
 function dbRequest(path: string, query: URLSearchParams, init: RequestInit = {}) {

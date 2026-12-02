@@ -77,6 +77,8 @@ export function createCircleStore({ url, serviceKey, fetcher = fetch, now = Date
 
   return {
     walletDb,
+    acquireRpc: cost => rpc('termul_arc_rpc_acquire', { p_cost: cost, p_id: randomUUID() }),
+    releaseRpc: (id, cooldown) => rpc('termul_arc_rpc_release', { p_id: id, p_cooldown_ms: cooldown }),
     accounts: {
       async get(handle) {
         const [row] = await request('termul_circle_accounts', { query: {

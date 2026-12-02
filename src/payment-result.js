@@ -190,14 +190,22 @@ export async function verifyPaymentReceipt(expected, deps, transactionHash, rece
 }
 
 async function findConfirmedPayment(expected, deps, transactionHash, receiptHint) {
+  const verified = async (hash, hint) => {
+    const saved = deps.verifiedReceipts?.get(hash.toLowerCase());
+    if (saved) return saved;
+    const proof = await verifyPaymentReceipt(expected, deps, hash, hint);
+    if (proof) deps.verifiedReceipts?.set(hash.toLowerCase(), proof);
+    return proof;
+  };
   const known = transactionHash || receiptHint?.transactionHash;
-  const direct = known && await verifyPaymentReceipt(expected, deps, known, receiptHint);
+  const direct = known && await verified(known, receiptHint);
+  if (!known && deps.verifiedReceipts?.size) return { ...deps.verifiedReceipts.values().next().value, attemptMatchesExpected: true };
   if (direct) return { ...direct, attemptMatchesExpected: true };
   let logs;
   try { logs = await deps.findPaymentLogs(); } catch { return null; }
   for (const hash of new Set((logs || []).filter(log => !log.removed).map(log => log.transactionHash))) {
-    if (hash === known) continue;
-    const proof = await verifyPaymentReceipt(expected, deps, hash);
+    if (typeof hash !== 'string' || hash === known) continue;
+    const proof = await verified(hash);
     if (proof) return { ...proof, attemptMatchesExpected: !known };
   }
   return null;
@@ -217,12 +225,12 @@ export async function reconcilePaymentAttempt({
   readBlock,
   readInvoiceAt,
   findPendingTransactions,
+  verifiedReceipts,
 }) {
-  const deps = { readReceipt, readTransaction, findPaymentLogs, readFinalizedBlock, readBlock, readInvoiceAt };
+  const deps = { readReceipt, readTransaction, findPaymentLogs, readFinalizedBlock, readBlock, readInvoiceAt, verifiedReceipts };
   let invoice;
   try {
-    const chainId = await readChainId();
-    if (Number(chainId) !== Number(expected.chainId)) {
+    if (Number(await readChainId()) !== Number(expected.chainId)) {
       return { status: 'unavailable', invoice: null, paymentTxHash: null, reason: 'wrong-chain', ambiguous: isAmbiguousPaymentError(error) };
     }
     invoice = await readInvoice();
@@ -336,6 +344,7 @@ export async function pollPaymentReconciliation({
   intervalMs = 2000,
   maxAttempts = 30,
   shouldContinue = () => true,
+  canPoll = () => true,
   onUpdate = () => {},
   sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
 }) {
@@ -352,6 +361,7 @@ export async function pollPaymentReconciliation({
     const delay = typeof intervalMs === 'function' ? intervalMs(attempt, result) : intervalMs;
     await sleep(delay);
     if (!shouldContinue()) break;
+    if (!canPoll()) { attempt--; continue; }
     try {
       result = await reconcile();
     } catch (error) {
