@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-import { encodeAbiParameters, encodeEventTopics, keccak256 } from 'viem';
+import { encodeAbiParameters, encodeEventTopics, keccak256, parseUnits } from 'viem';
 import { TERMUL_MAINNET } from '../../supabase/functions/_shared/termul-mainnet.js';
 import { invoiceAbi } from '../../experiments/circle-wallet-poc/managed-preflight.js';
 import { PilotError } from '../../experiments/circle-wallet-poc/invoice-pilot.js';
@@ -89,7 +89,10 @@ function fixture() {
       history: async () => record ? [record] : [],
       reserve(attempt, { owner, reviewId, sessionHash }) {
         assert.equal(sessionHash, hash(token));
-        if (!authorized || record || reviews.get(reviewId)?.owner !== owner) return false;
+        const selected = reviews.get(reviewId);
+        if (!authorized || record || selected?.owner !== owner) return false;
+        // The production reservation requires the attempt's fee caps to match the stored review exactly.
+        if (['gasLimit', 'maxFeePerGas', 'priorityFeePerGas'].some(field => attempt[field] !== selected.review[field])) return false;
         reviews.delete(reviewId);
         record = attempt;
         return true;
@@ -160,6 +163,32 @@ test('hosted Any Token denies non-Arc request parameters and requires its own ad
   assert.equal((await handler(request(review))).status, 403);
   assert.equal(f.count(), 0);
 });
+
+for (const [freshTip, label] of [['3', 'equals'], ['1', 'falls below']]) {
+  test(`hosted payment reserves and sends the approved fees when the fresh tip ${label} the review`, async () => {
+    const f = fixture();
+    const api = f.build({ allowExecution: true });
+    const prepared = await api(request(payment));
+    assert.equal(prepared.status, 200);
+    const { review } = await prepared.json();
+    assert.equal(review.priorityFeePerGas, '3000000000');
+    f.setTip(freshTip);
+    const response = await api(request({ action: 'execute', reviewId: review.reviewId, confirmed: true }));
+    const result = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(result));
+    assert.equal(result.challengeId, challengeId);
+    const record = f.getRecord();
+    for (const field of ['gasLimit', 'maxFeePerGas', 'priorityFeePerGas']) {
+      assert.equal(record[field], review[field], field);
+    }
+    const { fee } = f.requestBody();
+    assert.equal(fee.type, 'absolute');
+    assert.equal(fee.config.gasLimit, record.gasLimit);
+    assert.equal(parseUnits(fee.config.maxFee, 9).toString(), record.maxFeePerGas);
+    assert.equal(parseUnits(fee.config.priorityFee, 9).toString(), record.priorityFeePerGas);
+    assert.equal(f.count(), 1);
+  });
+}
 
 test('hosted payment invalidates a stale review across handler instances and requires a new confirmation', async () => {
   const f = fixture();

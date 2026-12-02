@@ -236,7 +236,6 @@ export function createInvoicePilot({ circle, arc, enabled = false, paymentEnable
       }
       const gas = BigInt(selected.gasLimit);
       const maxFee = BigInt(selected.maxFeePerGas);
-      const tip = fresh.priorityFeePerGas;
       const feeChanges = ['gasLimit', 'maxFeePerGas', 'priorityFeePerGas'].filter(field => fresh[field] > BigInt(selected[field]))
         .map(field => ({ field, reviewed: selected[field], current: String(fresh[field]) }));
       if (feeChanges.length) {
@@ -260,7 +259,7 @@ export function createInvoicePilot({ circle, arc, enabled = false, paymentEnable
           paymentKey: selected.merchant.toLowerCase() + ':' + selected.invoiceId } : {}),
         walletId: wallet.id, chainId: selected.chainId, calldataHash: selected.calldataHash,
         gasLimit: selected.gasLimit, maxFeePerGas: selected.maxFeePerGas,
-        priorityFeePerGas: String(tip), idempotencyKey: randomUUID(),
+        priorityFeePerGas: selected.priorityFeePerGas, idempotencyKey: randomUUID(),
         challengeId: null, transactionId: null, transactionHash: null, status: 'requesting', createdAt: new Date(now()).toISOString(),
       };
       if (!await journal.reserve(record, { owner, reviewId, sessionHash })) {
@@ -282,7 +281,7 @@ export function createInvoicePilot({ circle, arc, enabled = false, paymentEnable
            ...(fresh.value ? { amount: amount(fresh.value) } : {}),
           idempotencyKey: record.idempotencyKey, refId: record.idempotencyKey,
           fee: { type: 'absolute', config: {
-            gasLimit: record.gasLimit, maxFee: formatUnits(maxFee, 9), priorityFee: formatUnits(tip, 9),
+            gasLimit: record.gasLimit, maxFee: formatUnits(maxFee, 9), priorityFee: formatUnits(BigInt(record.priorityFeePerGas), 9),
           } },
         });
         if (!isUuid(result?.challengeId)) throw new Error('Missing challenge identifier.');

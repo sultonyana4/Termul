@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { encodeAbiParameters, encodeEventTopics, encodeFunctionData, keccak256, parseAbi, toFunctionSelector } from 'viem';
 import { createArcRpc, createServerArcRpc } from '../supabase/functions/_shared/arc-rpc.js';
@@ -276,4 +277,28 @@ test('index evidence recovers an invoice created on chain through an intermediar
   assert.equal(result.hash, hash);
   assert.equal(result.invoiceId, invoice);
   await assert.rejects(evidence.proof({ ...log, removed: true }), /receipt does not match/);
+});
+
+
+test('Arc safeupdate migration only adds singleton predicates to the three existing functions', async () => {
+  const migration = name => readFile(new URL('../supabase/migrations/' + name + '.sql', import.meta.url), 'utf8');
+  const [base, hotfix] = await Promise.all([
+    migration('20261202043454_termul_arc_rpc_history'),
+    migration('20261202054513_termul_arc_rpc_safeupdate_hotfix'),
+  ]);
+  const functions = [
+    ['termul_arc_rpc_acquire', 2],
+    ['termul_arc_rpc_release', 1],
+    ['termul_arc_history_advance', 4],
+  ];
+  const replacements = hotfix.trim().split(/\n\n(?=create or replace function)/);
+  assert.equal(replacements.length, functions.length);
+  for (const [i, [name, predicates]] of functions.entries()) {
+    const original = base.match(new RegExp(`create function public\\.${name}\\([\\s\\S]*?\\n\\$\\$;`))?.[0];
+    assert.ok(original, name);
+    const replacement = replacements[i];
+    assert.equal((replacement.match(/where singleton = true/g) ?? []).length, predicates, name);
+    assert.equal(replacement.replace('create or replace function', 'create function')
+      .replace(/\s+where singleton = true/g, ''), original);
+  }
 });

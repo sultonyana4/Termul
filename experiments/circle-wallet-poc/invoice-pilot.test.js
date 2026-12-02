@@ -150,14 +150,14 @@ test('execution rechecks wallet, expiry, simulation context, fresh fees and fund
   assert.equal(f.sent.length, 0);
 });
 
-test('small gas and fee changes fit the approved bounds and submit the current tip', async t => {
+test('small gas and fee changes fit the approved bounds and submit the approved tip', async t => {
   const f = fixture(t);
   const pilot = f.create();
   const review = await prepare(pilot, f.auth);
   f.state.medium = { ...medium, gasLimit: '136000', maxFee: '55', priorityFee: '2.8' };
   assert.equal((await execute(pilot, f.auth, review)).challengeId, challengeId);
-  assert.deepEqual(f.sent[0].fee.config, { gasLimit: review.gasLimit, maxFee: '60.71875', priorityFee: '2.8' });
-  assert.equal(f.journal().latest(wallet.address).priorityFeePerGas, '2800000000');
+  assert.deepEqual(f.sent[0].fee.config, { gasLimit: review.gasLimit, maxFee: '60.71875', priorityFee: '3' });
+  assert.equal(f.journal().latest(wallet.address).priorityFeePerGas, review.priorityFeePerGas);
 });
 
 test('an unavailable Arc preflight or Circle fee read never reserves or creates a challenge', async t => {
@@ -239,7 +239,7 @@ test('reviewed absolute fee caps and stable reference are persisted before exact
   assert.deepEqual(f.sent[0], {
     userToken, walletId: wallet.id, contractAddress: termul.contractAddress, callData: review.calldata,
     idempotencyKey: record.idempotencyKey, refId: record.idempotencyKey,
-    fee: { type: 'absolute', config: { gasLimit: '143653', maxFee: '60.71875', priorityFee: '2' } },
+    fee: { type: 'absolute', config: { gasLimit: '143653', maxFee: '60.71875', priorityFee: '3' } },
   });
   assert.match(record.idempotencyKey, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   assert.equal(record.calldataHash, keccak256(review.calldata));
@@ -397,7 +397,7 @@ test('installed SDK serializes managed fee caps and documented transaction polli
   ]);
   assert.deepEqual(received[0].body, {
     contractAddress: termul.contractAddress, walletId: wallet.id, callData: review.calldata,
-    gasLimit: '143653', maxFee: '60.71875', priorityFee: '2', idempotencyKey: key, refId: key,
+    gasLimit: '143653', maxFee: '60.71875', priorityFee: '3', idempotencyKey: key, refId: key,
   });
   assert.equal(received[1].query.get('blockchain'), 'ARC');
   assert.equal(received[1].query.get('operation'), 'CONTRACT_EXECUTION');
